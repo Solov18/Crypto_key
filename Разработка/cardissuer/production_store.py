@@ -1,0 +1,253 @@
+"""DPAPI-backed production policy and per-card keys, never mirrored into SQLite."""
+from __future__ import annotations
+
+import secrets
+import threading
+from pathlib import Path
+
+from .model import IssuerError, hex_field
+from .vault import load as decrypt, save as encrypt
+
+LEGACY_FUDAN_BATCH = "LEGACY_FUDAN_BATCH"
+CLEAN_MIFARE_1K = "CLEAN_MIFARE_1K"
+PRODUCTION_ACL = "0870FF"
+PRODUCTION_GPB = "69"
+CLEAN_FINGERPRINTS = frozenset({"NXP MIFARE Classic 1K"})
+INSECURE_SL1_KEYS = frozenset({
+    "112233445566", "66778899AABB",  # Keys shipped in the demo configuration.
+    "123456789ABC", "A0A1A2A3A4A5", "D3F7D3F7D3F7",
+})
+
+
+def _new_state() -> dict:
+    return {
+        "schema": 1, "active": None, "sl1": None,
+        "legacy": {"enabled": False, "fingerprint": "Fudan FM11RF08S 0590",
+                   "registered": {}, "allowed_data": {}},
+        "clean": {"enabled": False, "fingerprints": []},
+        "cards": {},
+    }
+
+
+class ProductionStore:
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.RLock()
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            if not self.path.is_file():
+                return _new_state()
+            data = decrypt(self.path)
+            if data.get("schema") != 1:
+                raise IssuerError("Версия защищённого профиля не поддерживается.")
+            data.pop("admin", None)
+            return data
+
+    def _save(self, state: dict) -> None:
+        encrypt(self.path, state)
+
+    def readiness(self, profile: str | None = None) -> tuple[str | None, list[str]]:
+        state = self.snapshot()
+        selected = profile or state["active"]
+        missing = []
+        sl1 = state["sl1"]
+        if sl1 is None:
+            missing.append("Один раз настройте ключ SL1 для сектора 13.")
+        else:
+            try:
+                hex_field(sl1.get("key"), 12, "Ключ SL1")
+            except IssuerError:
+                missing.append("Ключ SL1 в защищённых настройках повреждён.")
+            if sl1.get("kind") not in ("A", "B") or not sl1.get("version") or sl1.get("acl") != PRODUCTION_ACL or sl1.get("gpb") != PRODUCTION_GPB:
+                missing.append("Настройка SL1 неполная или повреждена.")
+        if selected is None:
+            missing.append("Не выбран профиль партии.")
+        elif selected == LEGACY_FUDAN_BATCH:
+            if not any(value != "00" * 16 for value in state["legacy"]["allowed_data"].values()):
+                missing.append("Не задан эталон старых данных партии Fudan.")
+            if not state["legacy"]["enabled"] and profile is None:
+                missing.append("Профиль партии Fudan не активирован.")
+        elif selected == CLEAN_MIFARE_1K:
+            if not CLEAN_FINGERPRINTS and not state["clean"]["fingerprints"]:
+                missing.append("Не задан разрешённый тип чистых карт.")
+            if not state["clean"]["enabled"] and profile is None:
+                missing.append("Профиль чистых карт не активирован.")
+        else:
+            missing.append("Выбран неизвестный профиль партии.")
+        if any(card["status"] in ("PENDING", "PARTIAL") for card in state["cards"].values()):
+            missing.append("Есть незавершённые карты; требуется разбор.")
+        return selected, missing
+
+    def auto_readiness(self) -> list[str]:
+        """Conditions for starting an automatic run, independent of old UI profiles."""
+        state = self.snapshot()
+        sl1 = state["sl1"]
+        if sl1 is None:
+            return ["Один раз настройте ключ панели SL1."]
+        try:
+            key = hex_field(sl1.get("key"), 12, "Ключ SL1")
+        except IssuerError:
+            return ["Защищённая настройка SL1 повреждена; сохраните её заново."]
+        if (key in {"000000000000", "FFFFFFFFFFFF"} | INSECURE_SL1_KEYS or
+                sl1.get("kind") not in ("A", "B") or not sl1.get("version") or
+                sl1.get("acl") != PRODUCTION_ACL or sl1.get("gpb") != PRODUCTION_GPB):
+            return ["Настройка SL1 неполная или содержит запрещённый ключ."]
+        return []
+
+    def configure_sl1(self, kind: str, key: str, version: str,
+                      *, forbidden: tuple[str, ...] = ()) -> None:
+        if kind not in ("A", "B") or not version.strip():
+            raise IssuerError("Укажите Key A или B и версию профиля SL1.")
+        key = hex_field(key, 12, "Ключ панели SL1")
+        if key == "000000000000":
+            raise IssuerError("Ключ SL1 не может быть нулевым. Введите действующий ключ панели из 12 HEX-символов.")
+        if key == "FFFFFFFFFFFF":
+            raise IssuerError("Заводской ключ FFFFFFFFFFFF не допускается для SL1. Введите действующий ключ панели.")
+        if key in INSECURE_SL1_KEYS:
+            raise IssuerError("Это известное демонстрационное или стандартное значение. Нужен действующий ключ панели из 12 HEX-символов.")
+        if key in forbidden:
+            raise IssuerError("Этот ключ запрещён политикой выпуска. Нужен другой действующий ключ панели из 12 HEX-символов.")
+        with self._lock:
+            state = self.snapshot()
+            if any(v["status"] in ("PENDING", "PARTIAL") for v in state["cards"].values()):
+                raise IssuerError("Сначала разберите незавершённые операции.")
+            state["sl1"] = {"kind": kind, "key": key, "version": version.strip(),
+                            "acl": PRODUCTION_ACL, "gpb": PRODUCTION_GPB}
+            self._save(state)
+
+    def set_legacy_data(self, blocks: dict[int, str]) -> None:
+        permitted = {}
+        for block, value in blocks.items():
+            if block not in range(1, 64) or block % 4 == 3:
+                raise IssuerError("Недопустимый блок в профиле очистки.")
+            permitted[str(block)] = hex_field(value, 32, "Данные старого блока")
+        with self._lock:
+            state = self.snapshot()
+            if state["legacy"]["enabled"] and state["legacy"]["allowed_data"]:
+                raise IssuerError("Эталон активной партии нельзя менять во время выпуска.")
+            state["legacy"]["allowed_data"] = permitted
+            self._save(state)
+
+    def register_fudan(self, uid: str, block0_sha256: str, fingerprint: str) -> None:
+        if fingerprint != "Fudan FM11RF08S 0590" or len(block0_sha256) != 64:
+            raise IssuerError("Карта не совпадает с разрешённым типом партии.")
+        with self._lock:
+            state = self.snapshot()
+            if uid in state["cards"]:
+                raise IssuerError("Карта уже проходила выпуск; регистрация запрещена.")
+            previous = state["legacy"]["registered"].get(uid)
+            if previous and previous != block0_sha256:
+                raise IssuerError("UID уже зарегистрирован с другим заводским блоком.")
+            state["legacy"]["registered"][uid] = block0_sha256
+            self._save(state)
+
+    def allow_clean_fingerprint(self, fingerprint: str) -> None:
+        fingerprint = fingerprint.strip()
+        if not fingerprint or len(fingerprint) > 100:
+            raise IssuerError("Укажите подтверждённый тип чистой карты.")
+        with self._lock:
+            state = self.snapshot()
+            if fingerprint not in state["clean"]["fingerprints"]:
+                state["clean"]["fingerprints"].append(fingerprint)
+            self._save(state)
+
+    def activate(self, profile: str) -> None:
+        if profile not in (LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K):
+            raise IssuerError("Неизвестный профиль партии.")
+        with self._lock:
+            state = self.snapshot()
+            if any(card["status"] in ("PENDING", "PARTIAL") for card in state["cards"].values()):
+                raise IssuerError("Есть незавершённые карты. Перед переключением профиля требуется разбор.")
+            if state["sl1"] is None:
+                raise IssuerError("Сначала задайте ключ авторизации панели SL1.")
+            if profile == LEGACY_FUDAN_BATCH and not any(
+                    value != "00" * 16 for value in state["legacy"]["allowed_data"].values()):
+                raise IssuerError("Не задан эталон старых данных партии Fudan. Неизвестные карты не допускаются.")
+            state["legacy"]["enabled"] = profile == LEGACY_FUDAN_BATCH
+            state["clean"]["enabled"] = profile == CLEAN_MIFARE_1K
+            state["active"] = profile
+            self._save(state)
+
+    def active(self) -> tuple[str, dict]:
+        profile, missing = self.readiness()
+        if missing:
+            raise IssuerError(" ".join(missing))
+        state = self.snapshot()
+        assert profile is not None
+        return profile, state
+
+    def card_status(self, uid: str) -> str | None:
+        card = self.snapshot()["cards"].get(uid)
+        return card["status"] if card else None
+
+    def card_keys(self, uid: str) -> tuple[str, tuple[tuple[str, str], ...]] | None:
+        """Return only this card's validated keys from the user-bound DPAPI profile."""
+        card = self.snapshot()["cards"].get(uid.upper())
+        if card is None:
+            return None
+        try:
+            pairs = card["keys"]
+            status = card["status"]
+            if status not in {"PENDING", "PARTIAL", "QUARANTINED", "ISSUED"} or len(pairs) != 16:
+                raise ValueError
+            validated = tuple((hex_field(pair[0], 12, "Key A"),
+                               hex_field(pair[1], 12, "Key B")) for pair in pairs)
+        except (KeyError, IndexError, TypeError, ValueError, IssuerError):
+            raise IssuerError("Ключи карты в защищённом хранилище повреждены.") from None
+        return status, validated
+
+    def reserve(self, uid: str, profile: str, fingerprint: str, block0_hash: str) -> tuple[tuple[str, str], ...]:
+        with self._lock:
+            state = self.snapshot()
+            if self.auto_readiness() or profile not in (LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K):
+                raise IssuerError("Профиль выпуска не готов.")
+            if uid in state["cards"]:
+                raise IssuerError("Карта уже проходила выпуск.")
+            if profile == LEGACY_FUDAN_BATCH and not any(
+                    value != "00" * 16 for value in state["legacy"]["allowed_data"].values()):
+                raise IssuerError("Эталон старой партии не настроен.")
+            if profile == CLEAN_MIFARE_1K and fingerprint not in (
+                    CLEAN_FINGERPRINTS | set(state["clean"]["fingerprints"])):
+                raise IssuerError("Тип чистой карты не разрешён.")
+            sl1 = state["sl1"]
+            used = {sl1["key"], "FFFFFFFFFFFF", "000000000000"}
+            pairs = []
+            for sector in range(16):
+                values = []
+                for kind in ("A", "B"):
+                    if sector == 13 and kind == sl1["kind"]:
+                        values.append(sl1["key"])
+                        continue
+                    while True:
+                        candidate = secrets.token_hex(6).upper()
+                        if candidate not in used:
+                            used.add(candidate)
+                            values.append(candidate)
+                            break
+                pairs.append(tuple(values))
+            state["cards"][uid] = {"status": "PENDING", "profile": profile,
+                                   "fingerprint": fingerprint, "block0_hash": block0_hash,
+                                   "keys": pairs, "version": sl1["version"]}
+            self._save(state)
+            return tuple(pairs)
+
+    def mark(self, uid: str, status: str) -> None:
+        if status not in ("PARTIAL", "ISSUED"):
+            raise IssuerError("Недопустимый статус ключевого материала.")
+        with self._lock:
+            state = self.snapshot()
+            if uid not in state["cards"]:
+                raise IssuerError("Ключи карты не найдены в защищённом хранилище.")
+            state["cards"][uid]["status"] = status
+            self._save(state)
+
+    def quarantine(self, uid: str) -> None:
+        """Retire a partial card from issuance; retain its keys for forensic recovery."""
+        with self._lock:
+            state = self.snapshot()
+            card = state["cards"].get(uid.upper())
+            if card is None or card["status"] not in ("PENDING", "PARTIAL"):
+                raise IssuerError("Незавершённая карта с этим UID не найдена.")
+            card["status"] = "QUARANTINED"
+            self._save(state)

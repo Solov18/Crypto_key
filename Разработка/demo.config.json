@@ -1,0 +1,30 @@
+{
+  "proxmark": {
+    "executable": "../Proxmark3/client/proxmark3.exe",
+    "port": "COM4",
+    "arguments": [
+      "-p",
+      "{port}",
+      "-c",
+      "{command}"
+    ],
+    "detect_ports": true
+  },
+  "keys": {
+    "a": "112233445566",
+    "b": "66778899AABB"
+  },
+  "sector1_blocks": {
+    "4": "434152442D4953535545522D44454D4F",
+    "5": "4D49464152452D314B2D544553540000"
+  },
+  "factory_keys": {
+    "a": "FFFFFFFFFFFF",
+    "b": "FFFFFFFFFFFF"
+  },
+  "access": {
+    "editable_acl": "787788",
+    "locked_acl": "078F0F",
+    "gpb": "69"
+  }
+}

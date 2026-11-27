@@ -1,0 +1,6 @@
+[=] Sector trailer (ST) write detected
+[+] ST checks ( ok )
+[=] Writing block no 7, key type:A - FFFFFFFFFFFF
+[=] data: 11 22 33 44 55 66 78 77 88 69 66 77 88 99 AA BB 
+[+] Write ( ok )
+[?] Hint: Try `hf mf rdbl` to verify
