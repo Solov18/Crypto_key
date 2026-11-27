@@ -108,7 +108,7 @@ class Window:
             self._icon.tk.call(str(self._icon), "copy", str(source), "-from", 140, 115, 710, 650,
                                "-to", 4, 4, "-subsample", 10, 10)
             self.root.iconphoto(True, self._icon)
-        icon_file = logo_file.with_name("dtel-key.ico")
+        icon_file = logo_file.with_name("dtel-brand.ico")
         if icon_file.is_file() and os.name == "nt":
             try:
                 self.root.iconbitmap(default=str(icon_file))
