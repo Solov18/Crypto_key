@@ -53,6 +53,7 @@ class SectorResult:
 @dataclass(frozen=True)
 class DiagnosticReport:
     state: str = "NOT_STARTED"
+    source: str = "DIAGNOSTIC"
     uid: str | None = None
     atqa: str | None = None
     sak: str | None = None

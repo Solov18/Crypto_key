@@ -4,10 +4,12 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from cardissuer.ledger import IssuanceRepository
 from cardissuer.diagnostics import DiagnosticEngine
+from cardissuer.issuance_report import report_from_issue
 from cardissuer.model import Card, IssuerError, Settings, ZERO
 from cardissuer.production import AlreadyIssued, ProductionIssuer, RecoveryRequired
 from cardissuer.production_store import MAGIC_GEN1A_TEST, ProductionStore
@@ -43,6 +45,8 @@ class MagicReader(FakeReader):
     def read_block(self, block, kind, key):
         if block == 0 and self.blocks[3][12:20] == "0870FF69":
             return self.blocks[0]
+        if getattr(self, "leak_block", None) == block and self.blocks[(block // 4) * 4 + 3][12:20] == "0870FF69":
+            return self.blocks[block]
         return super().read_block(block, kind, key)
 
     def _command(self, command):
@@ -86,6 +90,20 @@ class MagicIssuanceTests(unittest.TestCase):
         result = issuer.issue(self.reader.card)
         self.assertEqual(result.profile, MAGIC_GEN1A_TEST)
         self.assertEqual(result.hardware_reason, "MAGIC_GEN1A")
+        issued_report = report_from_issue(result)
+        self.assertEqual(len(issued_report.sectors), 16)
+        self.assertEqual(sum(len(sector.blocks) for sector in issued_report.sectors), 64)
+        self.assertEqual((issued_report.verified_a, issued_report.verified_b,
+                          issued_report.protected_sectors), (16, 16, 16))
+        self.assertEqual(issued_report.sectors[13].key_a_value, "C0DE00000009")
+        self.assertEqual(issued_report.sectors[13].gpb, "69")
+        self.assertEqual(sum(len(proof.denied_data_blocks) for proof in result.sectors), 47)
+        self.assertIn("клонирование", " ".join(issued_report.warnings))
+        with self.assertRaises(ValueError):
+            report_from_issue(replace(result, sectors=result.sectors[:-1]))
+        with self.assertRaises(ValueError):
+            report_from_issue(replace(result, sectors=(replace(result.sectors[0],
+                factory_keys_rejected=False), *result.sectors[1:])))
         self.assertEqual(self.reader.writes, list(range(3, 64, 4)))
         self.assertEqual(self.reader.blocks[0], "5E70303D23" + "00" * 11)
         self.assertEqual(restarted.card_status(self.reader.card.uid), "ISSUED")
@@ -147,6 +165,7 @@ class MagicIssuanceTests(unittest.TestCase):
         self.assertEqual(result.profile, MAGIC_GEN1A_TEST)
         self.assertEqual(len(self.reader.writes), 16)
         self.assertEqual(self.store.card_status(self.reader.card.uid), "ISSUED")
+        self.assertEqual(report_from_issue(result).protected_sectors, 16)
 
     def test_recovery_rejects_any_third_state_before_further_writes(self):
         self.issuer.capture_magic_test_template(self.reader.card)
@@ -159,6 +178,14 @@ class MagicIssuanceTests(unittest.TestCase):
             self.issuer.issue(self.reader.card)
         self.assertEqual(len(self.reader.writes), 3)
         self.assertEqual(self.store.card_status(self.reader.card.uid), "PARTIAL")
+
+    def test_readable_data_after_trailer_prevents_ready_result(self):
+        self.issuer.capture_magic_test_template(self.reader.card)
+        self.reader.leak_block = 5
+        with self.assertRaisesRegex(IssuerError, "чтение данных не закрыто"):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(self.store.card_status(self.reader.card.uid), "PARTIAL")
+        self.assertEqual(self.ledger.recent()[0][5], "PARTIAL")
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ from typing import Any
 
 from .demo import DemoReader
 from .diagnostics import DiagnosticEngine, DiagnosticReport
+from .issuance_report import report_from_issue
 from .model import Cancelled, Card, ConnectionFailure, IssuerError, save_client_path
 from .reader import MultipleDevices, ProxmarkReader
 from .production import ProductionIssuer, AlreadyIssued, RecoveryRequired
@@ -477,14 +478,38 @@ class Window:
                 else:
                     self._present(payload)
             elif action == "production_issue":
+                try:
+                    issued_report = report_from_issue(payload)
+                except ValueError:
+                    self.failures += 1
+                    self._stats()
+                    self.issuing = False
+                    self.stop_after_current = True
+                    self.await_removal = True
+                    self.card_title.set("Ключ не готов")
+                    self.card_info.set("Не удалось собрать полный отчёт проверки 16 секторов. Отложите карту.")
+                    self.status.set("Результат выпуска требует проверки администратором.")
+                    self._buttons()
+                    continue
                 if self.single_issue:
                     self.stop_after_current = True
                 self.successes += 1
                 self._stats()
                 self.await_removal = True
                 self.seen = Card(payload.uid, "", "")
+                self._show_diagnostic(issued_report)
+                self._show_diagnostic_details()
                 self.card_title.set("Ключ готов")
                 self.card_info.set(f"UID {payload.uid} · {PROFILE_NAMES.get(payload.profile, payload.profile)}")
+                denied = sum(len(proof.denied_data_blocks) for proof in payload.sectors)
+                self.diagnostic_stats.set(
+                    f"Результат выпуска · 16 секторов · Key A/B: 32 проверки · "
+                    f"ACL 0870FF / GPB 69: 16 · Чтение данных закрыто: {denied} блоков проверено")
+                self.diagnostic_notice.set(
+                    "Выберите сектор: полные ключи, ACL, GPB и результаты проверки блоков показаны справа.")
+                self.diagnostic_summary.set(
+                    "Все 16 секторов: Key A и Key B подтверждены; заводские ключи отклонены. "
+                    "Полные значения доступны во вкладке «Ключи всех секторов».")
                 verification = "Готово: 16 из 16 секторов проверены; Key A, Key B и ACL 0870FF подтверждены."
                 if payload.hardware_reason == "BACKDOOR":
                     verification += (" Аппаратная особенность: у чипа обнаружен дополнительный доступ (backdoor). "
@@ -629,11 +654,18 @@ class Window:
         self.block_tree.delete(*self.block_tree.get_children())
         self.keys_tree.delete(*self.keys_tree.get_children())
         for sector in report.sectors:
-            state = "Защищён · ACL 0870FF" if sector.protected else "ACL " + sector.acl if sector.acl else (
-                "Требуется ключ" if all(b.data is None for b in sector.blocks) else "Частично прочитан")
+            state = ("Key A/B и ACL проверены" if report.source == "ISSUANCE" and
+                     sector.key_a == "Успешная аутентификация" and
+                     sector.key_b == "Успешная аутентификация" and sector.acl == "0870FF" else
+                     "Защищён · ACL 0870FF" if sector.protected else
+                     "ACL " + sector.acl if sector.acl else
+                     "Требуется ключ" if all(b.data is None for b in sector.blocks) else
+                     "Частично прочитан")
             self.tree.insert("", "end", iid=str(sector.number), values=(
                 f"{sector.number:02d}", state,
-                f"{sum(b.data is not None or b.access.startswith('ACL доступен') for b in sector.blocks)}/{len(sector.blocks)} блоков"))
+                (f"{sum(b.data is not None or b.access == 'Чтение запрещено ACL' or b.access.startswith('ACL доступен') for b in sector.blocks)}/{len(sector.blocks)} проверок"
+                 if report.source == "ISSUANCE" else
+                 f"{sum(b.data is not None or b.access.startswith('ACL доступен') for b in sector.blocks)}/{len(sector.blocks)} блоков")))
             self.keys_tree.insert("", "end", iid=f"k:{sector.number}", values=(
                 f"{sector.number:02d}", sector.key_a_value or "Ключ отсутствует в хранилище",
                 "Успешно" if sector.key_a == "Успешная аутентификация" else sector.key_a,

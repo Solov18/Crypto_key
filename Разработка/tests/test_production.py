@@ -9,6 +9,7 @@ from pathlib import Path
 from cardissuer.ledger import IssuanceRepository
 from cardissuer.model import AuthFailure, Card, IssuerError, Settings, ZERO
 from cardissuer.production import ProductionIssuer
+from cardissuer.issuance_report import report_from_issue
 from cardissuer.production_store import CLEAN_MIFARE_1K, LEGACY_FUDAN_BATCH, ProductionStore
 from cardissuer.reader import CardIdentity, ReadDenied
 
@@ -87,6 +88,12 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(result.profile, LEGACY_FUDAN_BATCH)
         self.assertEqual(result.uid, self.reader.card.uid)
         self.assertEqual(result.hardware_reason, "BACKDOOR")
+        issued_report = report_from_issue(result)
+        self.assertEqual(len(issued_report.sectors), 16)
+        self.assertEqual((issued_report.verified_a, issued_report.verified_b), (16, 16))
+        self.assertEqual(issued_report.sectors[13].key_a_value, "C0DE00000009")
+        self.assertEqual(issued_report.sectors[0].blocks[0].data, self.reader.blocks[0])
+        self.assertIn("не проверено", issued_report.sectors[1].blocks[1].access)
         self.assertEqual(self.reader.blocks[4], ZERO)
         self.assertEqual(self.reader.blocks[5], ZERO)
         self.assertEqual(len(self.reader.writes), 18)

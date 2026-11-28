@@ -27,6 +27,20 @@ class IssueResult:
     fingerprint: str
     hardware_limited: bool
     hardware_reason: str = ""
+    sectors: tuple[IssueSectorProof, ...] = ()
+    block0_data: str | None = None
+
+
+@dataclass(frozen=True)
+class IssueSectorProof:
+    number: int
+    key_a: str
+    key_b: str
+    acl: str
+    gpb: str
+    empty_data_blocks: tuple[int, ...]
+    denied_data_blocks: tuple[int, ...]
+    factory_keys_rejected: bool
 
 
 Progress = Callable[[int, str, str], None]
@@ -233,6 +247,7 @@ class ProductionIssuer:
                 raise RecoveryRequired(f"Блок {block} отличается и от эталона, и от сохранённого результата.")
             if block % 4 == 3:
                 complete.append(actual == target)
+        proofs: list[IssueSectorProof] = []
         for sector, is_complete in enumerate(complete):
             self.progress(sector, "RECOVERY", f"Magic Gen1a: восстанавливаем сектор {sector + 1}/16")
             self._guard(card)
@@ -243,13 +258,16 @@ class ProductionIssuer:
                     raise RecoveryRequired(f"Сектор {sector}: исходный трейлер изменился перед восстановлением.")
                 self.magic_adapter.write_trailer(self.reader, card, sector,
                                                  key_a + "0870FF69" + key_b)
-            self._verify_sector(card, sector, key_a, key_b)
+            proofs.append(self._verify_sector(card, sector, key_a, key_b,
+                                              verify_all_data=True))
             self.ledger.sector(operation, sector, "VERIFIED")
-        if self._check_magic_block0(card, self.reader.read_magic_block(card, 0)) != record["block0_hash"]:
+        block0_data = self.reader.read_magic_block(card, 0)
+        if self._check_magic_block0(card, block0_data) != record["block0_hash"]:
             raise RecoveryRequired("Блок 0 изменился при восстановлении.")
         self.store.mark(card.uid, "ISSUED")
         self.ledger.finish(operation, "ISSUED")
-        return IssueResult(card.uid, MAGIC_GEN1A_TEST, identity.fingerprint, True, "MAGIC_GEN1A")
+        return IssueResult(card.uid, MAGIC_GEN1A_TEST, identity.fingerprint, True,
+                           "MAGIC_GEN1A", tuple(proofs), block0_data)
 
     def issue(self, card: Card) -> IssueResult:
         missing = self.store.auto_readiness()
@@ -289,6 +307,10 @@ class ProductionIssuer:
                          self._preflight(card, identity, profile, state, phase="RECHECK"))
             if rechecked != block0_hash:
                 raise IssuerError("Заводской блок карты изменился перед записью.")
+            block0_data = (self.reader.read_magic_block(card, 0) if profile == MAGIC_GEN1A_TEST
+                           else self.reader.read_block(0, "A", self.settings.factory_a))
+            if hashlib.sha256(bytes.fromhex(block0_data)).hexdigest() != block0_hash:
+                raise IssuerError("Блок 0 изменился перед записью.")
             self.progress(0, "RESERVING", "Готовим индивидуальные ключи для этой карты")
             keys = self.store.reserve(card.uid, profile, identity.fingerprint, block0_hash)
             reserved = True
@@ -324,6 +346,7 @@ class ProductionIssuer:
                 self._guard(card)
             self.progress(16, "CHECKING_DATA", "Данные всех 16 секторов подтверждены")
 
+            proofs: list[IssueSectorProof] = []
             for sector, (key_a, key_b) in enumerate(keys):
                 self.progress(sector, "VERIFYING", f"Записываем ключи и ACL сектора {sector + 1}/16; проверяем защиту")
                 self._guard(card)
@@ -334,16 +357,18 @@ class ProductionIssuer:
                 else:
                     self.reader.write_profile_trailer(sector * 4 + 3, "A", self.settings.factory_a, trailer)
                 self._guard(card)
-                self._verify_sector(card, sector, key_a, key_b)
+                proofs.append(self._verify_sector(card, sector, key_a, key_b,
+                                                  verify_all_data=profile == MAGIC_GEN1A_TEST))
                 self.ledger.sector(operation, sector, "VERIFIED")
             self.progress(16, "VERIFYING", "Ключи и ACL всех 16 секторов проверены")
 
             self.progress(16, "FINALIZING", "Проверяем UID и сохраняем результат в журнал")
             if self.reader.identify() != card:
                 raise IssuerError("Карта не подтверждена после записи всех секторов.")
-            if profile == MAGIC_GEN1A_TEST and self._check_magic_block0(
-                    card, self.reader.read_magic_block(card, 0)) != block0_hash:
-                raise IssuerError("Magic Gen1a: блок 0 изменился во время выпуска.")
+            if profile == MAGIC_GEN1A_TEST:
+                block0_data = self.reader.read_magic_block(card, 0)
+                if self._check_magic_block0(card, block0_data) != block0_hash:
+                    raise IssuerError("Magic Gen1a: блок 0 изменился во время выпуска.")
             self.store.mark(card.uid, "ISSUED")
             try:
                 self.ledger.finish(operation, "ISSUED")
@@ -354,7 +379,8 @@ class ProductionIssuer:
                                identity.has_backdoor or identity.magic_unknown,
                                "MAGIC_GEN1A" if profile == MAGIC_GEN1A_TEST else
                                "BACKDOOR" if identity.has_backdoor else
-                               "MAGIC_UNKNOWN" if identity.magic_unknown else "")
+                               "MAGIC_UNKNOWN" if identity.magic_unknown else "",
+                               tuple(proofs), block0_data)
         except Exception as exc:
             if reserved and self.store.card_status(card.uid) != "ISSUED":
                 try:
@@ -371,13 +397,16 @@ class ProductionIssuer:
                 raise
             raise IssuerError("Выпуск прерван внутренней ошибкой; карта требует проверки.") from None
 
-    def _verify_sector(self, card: Card, sector: int, key_a: str, key_b: str) -> None:
+    def _verify_sector(self, card: Card, sector: int, key_a: str, key_b: str,
+                       *, verify_all_data: bool = False) -> IssueSectorProof:
         trailer = sector * 4 + 3
+        acl, gpb = "", ""
         for kind, key in (("A", key_a), ("B", key_b)):
             self._guard(card)
             value = self.reader.read_block(trailer, kind, key)
             if value[12:20] != "0870FF69":
                 raise IssuerError(f"Сектор {sector}: права доступа не подтверждены.")
+            acl, gpb = value[12:18], value[18:20]
             self._guard(card)
         for kind, factory in (("A", self.settings.factory_a), ("B", self.settings.factory_b)):
             try:
@@ -387,10 +416,14 @@ class ProductionIssuer:
             else:
                 raise IssuerError(f"Сектор {sector}: заводской ключ {kind} всё ещё действует.")
         self._guard(card)
-        sample = sector * 4 + (1 if sector == 0 else 0)
-        try:
-            self.reader.read_block(sample, "A", key_a)
-        except ReadDenied:
+        data_blocks = tuple(range(sector * 4 + (1 if sector == 0 else 0), trailer))
+        checked = data_blocks if verify_all_data else data_blocks[:1]
+        for block in checked:
             self._guard(card)
-        else:
-            raise IssuerError(f"Сектор {sector}: обычное чтение данных не закрыто.")
+            try:
+                self.reader.read_block(block, "A", key_a)
+            except ReadDenied:
+                self._guard(card)
+            else:
+                raise IssuerError(f"Сектор {sector}, блок {block}: обычное чтение данных не закрыто.")
+        return IssueSectorProof(sector, key_a, key_b, acl, gpb, data_blocks, checked, True)
