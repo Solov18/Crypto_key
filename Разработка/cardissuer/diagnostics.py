@@ -10,6 +10,7 @@ from typing import Callable
 from .model import AuthFailure, Card, ConnectionFailure, IssuerError, Settings, acl_conditions
 from .reader import ABSENT, ANSI, AUTH_ERROR, ROWS, ProxmarkReader, ReadDenied, parse_card
 from .production_store import ProductionStore
+from .rfid_adapters import AdapterSelection, MediaObservation, select_adapter
 
 STATES = frozenset({"NOT_STARTED", "DETECTING", "IDENTIFIED", "READING_SECTORS",
                     "PARTIAL", "COMPLETED", "ERROR", "CANCELLED"})
@@ -69,6 +70,7 @@ class DiagnosticReport:
     warnings: tuple[str, ...] = ()
     reason: str = ""
     stored_status: str | None = None
+    adapter: AdapterSelection | None = None
 
     @property
     def verified_a(self) -> int:
@@ -106,6 +108,7 @@ class DiagnosticReport:
             "read_blocks": self.read_blocks, "inaccessible_blocks": self.inaccessible_blocks,
             "reason": self.reason, "warnings": list(self.warnings),
             "stored_status": self.stored_status,
+            "adapter": self.adapter.as_dict() if self.adapter else None,
             "pages": [vars(page) for page in self.pages],
             "sectors": [{"number": s.number, "trailer": s.trailer, "key_a": s.key_a,
                          "key_b": s.key_b, "acl": s.acl, "gpb": s.gpb,
@@ -205,8 +208,10 @@ class DiagnosticEngine:
         self._secure_state: dict | None = None
         self._absent_keys: set[str] = set()
         self._card_record: tuple[str, tuple[tuple[str, str], ...]] | None = None
+        self._last_report: DiagnosticReport | None = None
 
     def _emit(self, report: DiagnosticReport, text: str) -> None:
+        self._last_report = report
         self.progress(report, text)
 
     def _keys(self, uid: str, sector: int) -> tuple[tuple[str, str], ...]:
@@ -402,15 +407,18 @@ class DiagnosticEngine:
         return SectorResult(number, trailer, tuple(blocks), checks["A"], checks["B"],
                             acl, gpb, conditions, "; ".join(warnings), keys[0], keys[1])
 
-    def _ultralight(self, report: DiagnosticReport) -> DiagnosticReport:
+    def _ultralight(self, card: Card, report: DiagnosticReport,
+                    probe_output: str | None = None) -> DiagnosticReport:
         try:
-            code, info = self.reader._command("hf mfu info")
+            code, info = (0, probe_output) if probe_output is not None else self.reader._command("hf mfu info")
         except IssuerError as exc:
             if isinstance(exc, ConnectionFailure):
                 raise
             return replace(report, state="PARTIAL", reason="Структура страниц недоступна: " + str(exc))
-        if code != 0 or not re.search(r"NTAG|Ultralight", info, re.I):
+        if code != 0 or not re.search(r"^\[\+\].*\b(?:NTAG|Ultralight)\b", info, re.I | re.M):
             return replace(report, state="PARTIAL", reason="Модель ISO14443-A не определена")
+        if self.reader.identify() != card:
+            return replace(report, state="PARTIAL", reason="Карта сменилась во время определения Ultralight")
         model = re.search(r"\b(?:NTAG\s*\d+|MIFARE\s+Ultralight(?:\s+[A-Z0-9]+)?)\b", info, re.I)
         count_match = re.search(r"(?:pages|страниц)\s*[:=]\s*(\d+)", info, re.I)
         count = int(count_match.group(1)) if count_match else None
@@ -425,6 +433,8 @@ class DiagnosticEngine:
         for number in range(limit):
             if self.stop():
                 return replace(report, state="CANCELLED", reason="Остановлено оператором")
+            if self.reader.identify() != card:
+                return replace(report, state="PARTIAL", reason="Карта снята или заменена при чтении страниц")
             try:
                 code, output = self.reader._command(f"hf mfu rdbl -b {number}")
                 value = _mfu_page(output, number) if code == 0 else None
@@ -436,15 +446,108 @@ class DiagnosticEngine:
             page = BlockResult(number, "Страница", value, access, _ascii(value) if value else "")
             report = replace(report, pages=report.pages + (page,))
             self._emit(report, f"Страница {number + 1}/{limit}")
+        if self.reader.identify() != card:
+            return replace(report, state="PARTIAL", reason="Карта снята или заменена после чтения страниц")
         complete = count is not None and count <= limit
         return replace(report, state="COMPLETED" if complete else "PARTIAL",
                        reason="" if complete else
                        "Страницы конфигурации и возможные секреты не читались; размер памяти может быть больше")
 
+    def _adapter_state(self) -> dict | None:
+        if self.store is None:
+            return None
+        try:
+            return self.store.snapshot()
+        except IssuerError:
+            return None
+
+    @staticmethod
+    def _observation(report: DiagnosticReport, *, mfu_confirmed: bool = False) -> MediaObservation:
+        return MediaObservation(
+            protocol=report.protocol, uid=report.uid, atqa=report.atqa, sak=report.sak,
+            model=report.model, fingerprint=report.fingerprint,
+            manufacturer=report.manufacturer, magic=report.magic_capabilities,
+            backdoor=report.backdoor, prng=report.prng, mfu_confirmed=mfu_confirmed)
+
+    def _unknown_hf(self, card: Card, report: DiagnosticReport) -> DiagnosticReport:
+        if self.reader.identify() != card:
+            return replace(report, state="PARTIAL", reason="Карта снята или заменена при поиске типа HF")
+        try:
+            _, search = self.reader._command("hf search")
+            detected = re.search(r"MIFARE\s+DESFire|MIFARE\s+Plus|ISO\s*15693|"
+                                 r"FeliCa|NTAG\s*\d+|Ultralight", search, re.I)
+            if detected:
+                report = replace(report, model=detected.group(0))
+        except IssuerError as exc:
+            if isinstance(exc, ConnectionFailure):
+                raise
+        if self.reader.identify() != card:
+            return replace(report, state="PARTIAL", reason="Карта снята или заменена после поиска типа HF")
+        return replace(report, state="PARTIAL",
+                       reason="Тип памяти не подтверждён; чтение блоков не выполнялось")
+
+    def _diagnose_classic(self, card: Card, report: DiagnosticReport, sectors: int) -> DiagnosticReport:
+        report = replace(report, state="READING_SECTORS")
+        self._emit(report, "Проверяем разрешённые ключи секторов…")
+        if self.store and sectors == 16:
+            try:
+                self._card_record = self.store.card_keys(card.uid)
+            except IssuerError as exc:
+                report = replace(report, warnings=report.warnings + (str(exc),))
+            if self._card_record:
+                report = replace(report, stored_status=self._card_record[0])
+                if self._card_record[0] != "ISSUED":
+                    report = replace(report, warnings=report.warnings +
+                                     ("Выпуск этой карты не завершён; проверяйте каждый сектор отдельно",))
+            else:
+                report = replace(report, warnings=report.warnings +
+                                 ("Ключи карты отсутствуют в хранилище Card Issuer",))
+        self._probe_known_keys(card, sectors)
+        if self.stop():
+            return replace(report, state="CANCELLED", reason="Остановлено оператором")
+        if not self._keys(card.uid, 0) and not self._keys(card.uid, 13):
+            report = replace(report, warnings=report.warnings +
+                             ("Разрешённые ключи не подошли ни к одному сектору",))
+        for number in range(sectors):
+            if self.stop():
+                return replace(report, state="CANCELLED", reason="Остановлено оператором")
+            try:
+                if self._card_record:
+                    sector = self._stored_sector(card, number, self._card_record[1][number])
+                elif candidates := self._keys(card.uid, number):
+                    sector = self._classic_sector(card, number, sectors, candidates)
+                else:
+                    numbers = sector_blocks(number, sectors)
+                    blocks = tuple(BlockResult(b, "Трейлер" if b == numbers.stop - 1
+                                               else "Данные", access="Требуется ключ")
+                                   for b in numbers)
+                    sector = SectorResult(number, numbers.stop - 1, blocks,
+                                          warning="Разрешённые ключи не подошли")
+            except ConnectionFailure:
+                raise
+            except IssuerError as exc:
+                if "снята" in str(exc).lower() or "заменена" in str(exc).lower():
+                    raise
+                if self.stop():
+                    return replace(report, state="CANCELLED", reason="Остановлено оператором")
+                blocks = tuple(BlockResult(b, "Трейлер" if b == sector_blocks(number, sectors).stop - 1
+                                           else "Данные", access=str(exc))
+                               for b in sector_blocks(number, sectors))
+                pair = self._card_record[1][number] if self._card_record else (None, None)
+                sector = SectorResult(number, blocks[-1].number, blocks, warning=str(exc),
+                                      key_a_value=pair[0], key_b_value=pair[1])
+            report = replace(report, sectors=report.sectors + (sector,))
+            self._emit(report, f"Сектор {number + 1}/{sectors}")
+        if self.reader.identify() != card:
+            return replace(report, state="PARTIAL",
+                           reason="Карта снята или заменена после чтения секторов")
+        return replace(report, state="COMPLETED")
+
     def run(self) -> DiagnosticReport:
         self._card_record = None
         self._secure_state = None
         self._absent_keys.clear()
+        self._last_report = None
         report = DiagnosticReport(state="DETECTING")
         self._emit(report, "Определяем носитель…")
         try:
@@ -486,7 +589,9 @@ class DiagnosticEngine:
                 self._emit(report, "Аппаратные особенности считаны")
                 if sectors:
                     try:
-                        _, info = self.reader._command("hf mf info")
+                        info_code, info = self.reader._command("hf mf info")
+                        if info_code != 0:
+                            raise IssuerError("hf mf info не подтвердил сведения о чипе")
                         info_uid = re.search(r"^\[\+\]\s*UID:\s*([0-9A-F ]+)", info, re.I | re.M)
                         if info_uid and "".join(info_uid.group(1).split()).upper() != card.uid:
                             return replace(report, state="PARTIAL",
@@ -518,75 +623,23 @@ class DiagnosticEngine:
                             raise
                         report = replace(report, warnings=report.warnings +
                                          ("Дополнительные сведения о чипе недоступны: " + str(exc),))
-                    report = replace(report, state="READING_SECTORS")
-                    self._emit(report, "Проверяем разрешённые ключи секторов…")
-                    if self.store and sectors == 16:
-                        try:
-                            self._card_record = self.store.card_keys(card.uid)
-                        except IssuerError as exc:
-                            report = replace(report, warnings=report.warnings + (str(exc),))
-                        if self._card_record:
-                            report = replace(report, stored_status=self._card_record[0])
-                            if self._card_record[0] != "ISSUED":
-                                report = replace(report, warnings=report.warnings +
-                                                 ("Выпуск этой карты не завершён; проверяйте каждый сектор отдельно",))
-                        else:
-                            report = replace(report, warnings=report.warnings +
-                                             ("Ключи карты отсутствуют в хранилище Card Issuer",))
-                    self._probe_known_keys(card, sectors)
-                    if self.stop():
-                        return replace(report, state="CANCELLED", reason="Остановлено оператором")
-                    if not self._keys(card.uid, 0) and not self._keys(card.uid, 13):
-                        report = replace(report, warnings=report.warnings +
-                                         ("Разрешённые ключи не подошли ни к одному сектору",))
-                    for number in range(sectors):
-                        if self.stop():
-                            return replace(report, state="CANCELLED", reason="Остановлено оператором")
-                        try:
-                            if self._card_record:
-                                sector = self._stored_sector(card, number, self._card_record[1][number])
-                            elif candidates := self._keys(card.uid, number):
-                                sector = self._classic_sector(card, number, sectors, candidates)
-                            else:
-                                numbers = sector_blocks(number, sectors)
-                                blocks = tuple(BlockResult(b, "Трейлер" if b == numbers.stop - 1
-                                                           else "Данные", access="Требуется ключ")
-                                               for b in numbers)
-                                sector = SectorResult(number, numbers.stop - 1, blocks,
-                                                      warning="Разрешённые ключи не подошли")
-                        except ConnectionFailure:
-                            raise
-                        except IssuerError as exc:
-                            if "снята" in str(exc).lower() or "заменена" in str(exc).lower():
-                                raise
-                            if self.stop():
-                                return replace(report, state="CANCELLED", reason="Остановлено оператором")
-                            blocks = tuple(BlockResult(b, "Трейлер" if b == sector_blocks(number, sectors).stop - 1
-                                                       else "Данные", access=str(exc))
-                                           for b in sector_blocks(number, sectors))
-                            pair = self._card_record[1][number] if self._card_record else (None, None)
-                            sector = SectorResult(number, blocks[-1].number, blocks, warning=str(exc),
-                                                  key_a_value=pair[0], key_b_value=pair[1])
-                        report = replace(report, sectors=report.sectors + (sector,))
-                        self._emit(report, f"Сектор {number + 1}/{sectors}")
-                    if self.reader.identify() != card:
-                        return replace(report, state="PARTIAL",
-                                       reason="Карта снята или заменена после чтения секторов")
-                    return replace(report, state="COMPLETED")
+                    adapter, selection = select_adapter(self._observation(report), self._adapter_state())
+                    report = replace(report, adapter=selection)
+                    return adapter.diagnose(self, card, report)
                 if card.sak == "00":
-                    ultralight = self._ultralight(report)
-                    if ultralight.pages or ultralight.model != "Модель не определена":
-                        return ultralight
-                try:
-                    _, search = self.reader._command("hf search")
-                    detected = re.search(r"MIFARE\s+DESFire|MIFARE\s+Plus|ISO\s*15693|"
-                                         r"FeliCa|NTAG\s*\d+|Ultralight", search, re.I)
-                    if detected:
-                        report = replace(report, model=detected.group(0))
-                except IssuerError as exc:
-                    if isinstance(exc, ConnectionFailure):
-                        raise
-                return replace(report, state="PARTIAL", reason="Тип памяти не подтверждён; чтение блоков не выполнялось")
+                    try:
+                        mfu_code, mfu_info = self.reader._command("hf mfu info")
+                        if mfu_code == 0 and re.search(
+                                r"^\[\+\].*\b(?:NTAG|Ultralight)\b", mfu_info, re.I | re.M):
+                            adapter, selection = select_adapter(self._observation(report, mfu_confirmed=True))
+                            return adapter.diagnose(self, card, replace(report, adapter=selection), mfu_info)
+                    except IssuerError as exc:
+                        if isinstance(exc, ConnectionFailure):
+                            raise
+                        report = replace(report, warnings=report.warnings +
+                                         ("hf mfu info недоступен: " + str(exc),))
+                adapter, selection = select_adapter(self._observation(report))
+                return adapter.diagnose(self, card, replace(report, adapter=selection))
             # LF and other HF protocols have no Classic sector map.
             for command, protocol in (("hf search", "HF"), ("lf search", "LF")):
                 if self.stop():
@@ -596,11 +649,16 @@ class DiagnosticEngine:
                     match = re.search(r"(?:UID|ID)\s*[:=]\s*([0-9A-F ]{4,32})", output, re.I)
                     detected = re.search(r"EM\s*410x|HID\s+Prox|Indala|AWID|IO\s+Prox|"
                                          r"ISO\s*15693|ISO\s*14443-B|FeliCa", output, re.I)
-                    return replace(report, state="PARTIAL", protocol=protocol,
-                                   uid="".join(match.group(1).split()).upper() if match else None,
-                                   model=detected.group(0) if detected else "Модель не определена",
-                                   reason="Протокол обнаружен; декодер памяти для этого типа недоступен")
+                    found = replace(report, state="PARTIAL", protocol=protocol,
+                                    uid="".join(match.group(1).split()).upper() if match else None,
+                                    model=detected.group(0) if detected else "Модель не определена",
+                                    reason="Протокол обнаружен; декодер памяти для этого типа недоступен")
+                    _, selection = select_adapter(self._observation(found))
+                    return replace(found, adapter=selection)
             return replace(report, state="ERROR", reason="Карта не обнаружена")
         except (IssuerError, ConnectionFailure) as exc:
+            if self._last_report and (len(self._last_report.sectors) > len(report.sectors) or
+                                      len(self._last_report.pages) > len(report.pages)):
+                report = self._last_report
             return replace(report, state="PARTIAL" if report.uid or report.sectors else "ERROR",
                            reason=str(exc))

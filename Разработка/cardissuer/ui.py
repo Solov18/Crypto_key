@@ -80,6 +80,7 @@ class Window:
         self.card_title = tk.StringVar(value="Ожидание карты")
         self.card_info = tk.StringVar(value="UID, тип и результат проверки появятся здесь.")
         self.hardware_info = tk.StringVar(value="")
+        self.adapter_info = tk.StringVar(value="")
         self.status = tk.StringVar(value="Проверяем считыватель…")
         self.profile_status = tk.StringVar(value="")
         self.statistics = tk.StringVar()
@@ -188,6 +189,9 @@ class Window:
                  font=(UI_FONT, 11), justify="left", wraplength=1020).pack(fill="x", pady=(4, 0))
         if self.production:
             tk.Label(card_panel, textvariable=self.hardware_info, bg=PANEL, fg=MUTED,
+                     font=(UI_FONT, 10), anchor="w", justify="left",
+                     wraplength=1020).pack(fill="x", pady=(3, 0))
+            tk.Label(card_panel, textvariable=self.adapter_info, bg=PANEL, fg=MUTED,
                      font=(UI_FONT, 10), anchor="w", justify="left",
                      wraplength=1020).pack(fill="x", pady=(3, 0))
             self.diagnostic_stats = tk.StringVar(master=self.root, value="")
@@ -487,6 +491,7 @@ class Window:
                     verification += (" Аппаратная особенность: признаки Magic нельзя исключить. "
                                      "Защита от дополнительного доступа к чипу не подтверждена.")
                 self.hardware_info.set(verification)
+                self.adapter_info.set("")
                 self.status.set("Все 16 секторов проверены. Снимите карту.")
                 self.progress.configure(value=16, maximum=16)
             elif action == "diagnostic":
@@ -544,6 +549,7 @@ class Window:
         self.card_title.set(f"{stages.get(phase, 'Подготавливаем ключ')} · UID {uid}")
         self.card_info.set(message)
         self.hardware_info.set("Не убирайте ключ, пока не появится надпись «Ключ готов».")
+        self.adapter_info.set("")
         self.status.set(message)
         self.progress.configure(value=sector, maximum=16)
 
@@ -571,6 +577,7 @@ class Window:
 
     def _show_diagnostic(self, report: DiagnosticReport) -> None:
         self.diagnostic_report = report
+        self.adapter_info.set(report.adapter.summary() if report.adapter else "")
         title = ("ИДЁТ ДИАГНОСТИКА — НЕ УБИРАЙТЕ КАРТУ" if report.state in
                  {"DETECTING", "IDENTIFIED", "READING_SECTORS"} else
                  "ДИАГНОСТИКА ЗАВЕРШЕНА" if report.state == "COMPLETED" else
@@ -684,6 +691,7 @@ class Window:
         self.report = None
         self.diagnostic_report = None
         self.hardware_info.set("")
+        self.adapter_info.set("")
         if self.production:
             self.diagnostic_stats.set("")
             self.diagnostic_notice.set("")
@@ -953,6 +961,7 @@ class Window:
         self.issuing = True
         self._show_workflow()
         self.hardware_info.set("")
+        self.adapter_info.set("")
         self.diagnostic_stats.set("")
         self.diagnostic_notice.set("")
         self.single_issue = single
