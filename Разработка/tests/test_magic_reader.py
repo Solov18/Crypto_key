@@ -65,7 +65,7 @@ class MagicReaderTests(unittest.TestCase):
         reader = FakeMagicIceman()
         self.assertEqual(len(reader.read_magic_sector(reader.card, 0)), 4)
         reader.bad_sector = True
-        with self.assertRaisesRegex(IssuerError, "не прочитан полностью"):
+        with self.assertRaisesRegex(IssuerError, "неполностью|неоднозначно"):
             reader.read_magic_sector(reader.card, 0)
 
     def test_write_rejects_uid_data_and_wrong_acl(self):

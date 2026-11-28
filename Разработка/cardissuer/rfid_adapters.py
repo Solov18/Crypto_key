@@ -41,6 +41,7 @@ class MediaObservation:
     manufacturer: str | None = None
     magic: str | None = None
     backdoor: bool | None = None
+    backdoor_reported: bool = False
     prng: str | None = None
     mfu_confirmed: bool = False
 
@@ -167,7 +168,7 @@ class FudanAdapter(ClassicAdapter):
         base = super().describe(observation, state)
         legacy = (state or {}).get("legacy") or {}
         approved = (observation.fingerprint == legacy.get("fingerprint") and
-                    observation.backdoor is True and
+                    observation.backdoor_reported and
                     any(value != "00" * 16 for value in
                         (legacy.get("allowed_data") or {}).values()))
         reason = ("Только при совпадении эталона партии и всех исходных блоков; "

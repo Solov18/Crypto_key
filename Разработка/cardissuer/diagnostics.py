@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Callable
 
 from .model import AuthFailure, Card, ConnectionFailure, IssuerError, Settings, acl_conditions
-from .reader import ABSENT, ANSI, AUTH_ERROR, ROWS, ProxmarkReader, ReadDenied, parse_card
+from .reader import (ABSENT, ANSI, AUTH_ERROR, ROWS, BackdoorAmbiguous,
+                     BackdoorUnavailable, ProxmarkReader, ReadDenied, parse_card)
 from .production_store import ProductionStore
 from .rfid_adapters import AdapterSelection, MediaObservation, select_adapter
 
@@ -22,8 +23,9 @@ class BlockResult:
     number: int
     kind: str
     data: str | None = None
-    access: str = "Требуется ключ"
+    access: str = "Доступ не проверен"
     ascii: str = ""
+    method: str = "NOT_READ"
 
 
 @dataclass(frozen=True)
@@ -31,21 +33,23 @@ class SectorResult:
     number: int
     trailer: int
     blocks: tuple[BlockResult, ...]
-    key_a: str = "Не подтверждён"
-    key_b: str = "Не подтверждён"
+    key_a: str = "Проверка не выполнена"
+    key_b: str = "Проверка не выполнена"
     acl: str | None = None
     gpb: str | None = None
     conditions: tuple[int, ...] | None = None
     warning: str = ""
     key_a_value: str | None = field(default=None, repr=False)
     key_b_value: str | None = field(default=None, repr=False)
+    key_a_origin: str = "UNKNOWN"
+    key_b_origin: str = "UNKNOWN"
 
     @property
     def protected(self) -> bool:
         return (self.key_a == "Успешная аутентификация" and
                 self.key_b == "Успешная аутентификация" and
                 self.acl == "0870FF" and self.gpb == "69" and
-                all(block.access == "Чтение запрещено ACL" for block in self.blocks[:-1]
+                all(block.access.startswith("Чтение запрещено ACL") for block in self.blocks[:-1]
                     if block.number != 0) and
                 (self.number != 0 or self.blocks[0].data is not None))
 
@@ -62,6 +66,9 @@ class DiagnosticReport:
     manufacturer: str = "Не определён"
     fingerprint: str | None = None
     backdoor: bool | None = None
+    backdoor_reported: bool = False
+    backdoor_status: str = "NOT_TESTED"
+    backdoor_method: str | None = None
     magic_capabilities: str | None = None
     prng: str | None = None
     sector_count: int = 0
@@ -69,6 +76,7 @@ class DiagnosticReport:
     sectors: tuple[SectorResult, ...] = ()
     pages: tuple[BlockResult, ...] = ()
     warnings: tuple[str, ...] = ()
+    errors: tuple[str, ...] = ()
     reason: str = ""
     stored_status: str | None = None
     adapter: AdapterSelection | None = None
@@ -93,6 +101,55 @@ class DiagnosticReport:
                 + sum(page.data is not None for page in self.pages))
 
     @property
+    def hardware_read_blocks(self) -> int:
+        return sum("MAGIC_BACKDOOR" in block.method for sector in self.sectors
+                   for block in sector.blocks)
+
+    @property
+    def normal_read_blocks(self) -> int:
+        return sum("MIFARE_AUTH" in block.method for sector in self.sectors
+                   for block in sector.blocks)
+
+    @property
+    def coverage_complete(self) -> bool:
+        """A finished command sequence is not proof of all Classic credentials."""
+        if self.state != "COMPLETED" or self.errors:
+            return False
+        if self.sectors:
+            return (len(self.sectors) == self.sector_count and
+                    self.read_blocks == self.block_count and
+                    self.verified_a == self.sector_count and
+                    self.verified_b == self.sector_count)
+        if self.pages:
+            return self.block_count == len(self.pages) and all(p.data is not None for p in self.pages)
+        return False
+
+    @property
+    def evidence(self) -> tuple[tuple[str, str, str], ...]:
+        """Field, confirmation state, and provenance for the displayed facts."""
+        facts = [
+            ("UID/ATQA/SAK", "CONFIRMED" if self.uid else "UNKNOWN", "hf 14a reader"),
+            ("Тип/геометрия", "DERIVED" if self.sector_count else "UNKNOWN", "SAK + адаптер"),
+            ("Производитель", "CONFIRMED" if self.manufacturer != "Не определён" else "UNKNOWN",
+             "hf mf info: Fingerprint"),
+            ("Magic", "CONFIRMED" if self.magic_capabilities else "UNKNOWN", "hf 14a info / hf mf info"),
+            ("PRNG", "CONFIRMED" if self.prng else "UNKNOWN", "hf 14a info / hf mf info"),
+            ("Backdoor", self.backdoor_status, self.backdoor_method or "не проверялся"),
+            ("Обычное чтение", "CONFIRMED" if self.normal_read_blocks else
+             "NO_BLOCKS_READ" if self.sectors else "NOT_APPLICABLE", "hf mf rdsc/rdbl"),
+            ("Аппаратное чтение", "CONFIRMED" if self.hardware_read_blocks else self.backdoor_status,
+             self.backdoor_method or "не проверялось"),
+            ("Key A/B", "CONFIRMED" if self.coverage_complete and self.sectors else
+             "PARTIAL" if self.verified_a or self.verified_b else "UNKNOWN",
+             "DPAPI или известный кандидат + физическая аутентификация"),
+            ("ACL/GPB", "CONFIRMED" if any(s.acl for s in self.sectors) else "UNKNOWN",
+             "трейлер: hf mf rdsc/rdbl или подтверждённое аппаратное чтение"),
+            ("Запись", "CONDITIONAL" if self.adapter and self.adapter.write.status == "После проверки"
+             else "UNAVAILABLE", "политика адаптера; карта не изменялась"),
+        ]
+        return tuple(facts)
+
+    @property
     def inaccessible_blocks(self) -> int:
         return (sum(len(sector.blocks) for sector in self.sectors) + len(self.pages)
                 - self.read_blocks)
@@ -103,16 +160,25 @@ class DiagnosticReport:
             "state": self.state, "uid": self.uid, "atqa": self.atqa, "sak": self.sak,
             "protocol": self.protocol, "model": self.model,
             "manufacturer": self.manufacturer, "fingerprint": self.fingerprint,
-            "backdoor": self.backdoor, "magic_capabilities": self.magic_capabilities,
+            "backdoor": self.backdoor, "backdoor_reported": self.backdoor_reported,
+            "backdoor_status": self.backdoor_status,
+            "backdoor_method": self.backdoor_method,
+            "magic_capabilities": self.magic_capabilities,
             "prng": self.prng,
             "sector_count": self.sector_count, "block_count": self.block_count,
             "read_blocks": self.read_blocks, "inaccessible_blocks": self.inaccessible_blocks,
-            "reason": self.reason, "warnings": list(self.warnings),
+            "normal_read_blocks": self.normal_read_blocks,
+            "hardware_read_blocks": self.hardware_read_blocks,
+            "coverage_complete": self.coverage_complete,
+            "reason": self.reason, "warnings": list(self.warnings), "errors": list(self.errors),
+            "evidence": [{"field": field, "status": status, "source": source}
+                         for field, status, source in self.evidence],
             "stored_status": self.stored_status,
             "adapter": self.adapter.as_dict() if self.adapter else None,
             "pages": [vars(page) for page in self.pages],
             "sectors": [{"number": s.number, "trailer": s.trailer, "key_a": s.key_a,
-                         "key_b": s.key_b, "acl": s.acl, "gpb": s.gpb,
+                         "key_b": s.key_b, "key_a_origin": s.key_a_origin,
+                         "key_b_origin": s.key_b_origin, "acl": s.acl, "gpb": s.gpb,
                          "conditions": s.conditions, "warning": s.warning,
                          "blocks": [vars(b) for b in s.blocks]} for s in self.sectors],
         }
@@ -126,7 +192,9 @@ class DiagnosticReport:
                      f"PRNG: {self.prng or 'не определён'}",
                      f"ATQA: {self.atqa or '—'}  SAK: {self.sak or '—'}",
                      f"Секторов: {len(self.sectors)}/{self.sector_count}; "
-                     f"прочитано блоков: {self.read_blocks}; недоступно: {self.inaccessible_blocks}"]
+                     f"прочитано блоков: {self.read_blocks}; недоступно: {self.inaccessible_blocks}",
+                     f"Обычное чтение: {self.normal_read_blocks}; аппаратное: {self.hardware_read_blocks}",
+                     f"Backdoor: {self.backdoor_status}; способ: {self.backdoor_method or 'не проверялся'}"]
             lines.extend(f"Предупреждение: {w}" for w in self.warnings)
             if self.reason:
                 lines.append(f"Причина остановки: {self.reason}")
@@ -272,6 +340,7 @@ class DiagnosticEngine:
         found: dict[int, str] = {}
         accepted: dict[str, str] = {}
         accepted_values: dict[str, str] = {}
+        attempted: set[str] = set()
         errors: dict[int, str] = {}
         if self.reader.identify() != card:
             raise IssuerError("Карта снята или заменена во время диагностики.")
@@ -280,6 +349,7 @@ class DiagnosticEngine:
                 break
             if kind in accepted:
                 continue
+            attempted.add(kind)
             code, output = self.reader._command(f"hf mf rdsc --sec {number} -{kind.lower()} -k {key}")
             rows = {block: value for block, value in _rows(output).items() if block in numbers}
             if rows:
@@ -328,12 +398,19 @@ class DiagnosticEngine:
              "Трейлер недоступен" if block == trailer else
              "Чтение доступно; " + _block_rights(block, numbers, conditions)
              if block in found else
-             errors.get(block, "Требуется ключ")),
+             errors.get(block, "Значение ключа неизвестно; известные варианты не подошли")),
             _ascii(found[block]) if block in found and block != trailer else "",
+            "MIFARE_AUTH" if block in found else "NOT_READ",
         ) for block in numbers)
-        return SectorResult(number, trailer, blocks, accepted.get("A", "Не подтверждён"),
-                            accepted.get("B", "Не подтверждён"), acl, gpb, conditions, warning,
-                            accepted_values.get("A"), accepted_values.get("B"))
+        return SectorResult(number, trailer, blocks,
+                            accepted.get("A", "Известные варианты отклонены" if "A" in attempted else
+                                         "Проверка не выполнена"),
+                            accepted.get("B", "Известные варианты отклонены" if "B" in attempted else
+                                         "Проверка не выполнена"),
+                            acl, gpb, conditions, warning,
+                            accepted_values.get("A"), accepted_values.get("B"),
+                            "KNOWN_CANDIDATE" if "A" in accepted else "UNKNOWN",
+                            "KNOWN_CANDIDATE" if "B" in accepted else "UNKNOWN")
 
     def _stored_sector(self, card: Card, number: int, keys: tuple[str, str]) -> SectorResult:
         """Verify both saved keys through physical trailer reads, then probe data rights."""
@@ -380,10 +457,11 @@ class DiagnosticEngine:
         for block in numbers:
             if block == trailer:
                 blocks.append(BlockResult(block, "Трейлер", access=(
-                    "ACL доступен; Key A скрыт протоколом" if acl else "Трейлер недоступен")))
+                    "ACL доступен; Key A скрыт протоколом" if acl else "Трейлер недоступен"),
+                    method="MIFARE_AUTH" if acl else "NOT_READ"))
                 continue
             value = None
-            access = "Требуется ключ" if not trailers else "Чтение не подтверждено"
+            access = "Проверка не выполнена: оба ключа не подтвердились" if not trailers else "Чтение не подтверждено"
             for kind, key in zip(("A", "B"), keys):
                 if checks[kind] != "Успешная аутентификация":
                     continue
@@ -404,9 +482,11 @@ class DiagnosticEngine:
                         raise IssuerError("Карта снята или заменена во время диагностики.") from None
                     access = str(exc)
             blocks.append(BlockResult(block, "Данные", value, access,
-                                      _ascii(value) if value else ""))
+                                      _ascii(value) if value else "",
+                                      "MIFARE_AUTH" if value is not None else "NOT_READ"))
         return SectorResult(number, trailer, tuple(blocks), checks["A"], checks["B"],
-                            acl, gpb, conditions, "; ".join(warnings), keys[0], keys[1])
+                            acl, gpb, conditions, "; ".join(warnings), keys[0], keys[1],
+                            "DPAPI", "DPAPI")
 
     def _ultralight(self, card: Card, report: DiagnosticReport,
                     probe_output: str | None = None) -> DiagnosticReport:
@@ -444,7 +524,9 @@ class DiagnosticEngine:
                 raise
             except IssuerError as exc:
                 value, access = None, str(exc)
-            page = BlockResult(number, "Страница", value, access, _ascii(value) if value else "")
+            page = BlockResult(number, "Страница", value, access,
+                               _ascii(value) if value else "",
+                               "MFU_READ" if value else "NOT_READ")
             report = replace(report, pages=report.pages + (page,))
             self._emit(report, f"Страница {number + 1}/{limit}")
         if self.reader.identify() != card:
@@ -468,7 +550,8 @@ class DiagnosticEngine:
             protocol=report.protocol, uid=report.uid, atqa=report.atqa, sak=report.sak,
             model=report.model, fingerprint=report.fingerprint,
             manufacturer=report.manufacturer, magic=report.magic_capabilities,
-            backdoor=report.backdoor, prng=report.prng, mfu_confirmed=mfu_confirmed)
+            backdoor=report.backdoor, backdoor_reported=report.backdoor_reported,
+            prng=report.prng, mfu_confirmed=mfu_confirmed)
 
     def _unknown_hf(self, card: Card, report: DiagnosticReport) -> DiagnosticReport:
         if self.reader.identify() != card:
@@ -502,7 +585,8 @@ class DiagnosticEngine:
                                      ("Выпуск этой карты не завершён; проверяйте каждый сектор отдельно",))
             else:
                 report = replace(report, warnings=report.warnings +
-                                 ("Ключи карты отсутствуют в хранилище Card Issuer",))
+                                 ("Для UID нет записи Card Issuer: значения Key A/B неизвестны, "
+                                  "если проверенные известные ключи не подойдут",))
         self._probe_known_keys(card, sectors)
         if self.stop():
             return replace(report, state="CANCELLED", reason="Остановлено оператором")
@@ -520,10 +604,12 @@ class DiagnosticEngine:
                 else:
                     numbers = sector_blocks(number, sectors)
                     blocks = tuple(BlockResult(b, "Трейлер" if b == numbers.stop - 1
-                                               else "Данные", access="Требуется ключ")
+                                               else "Данные",
+                                               access="Значение ключа неизвестно; известные варианты не подошли")
                                    for b in numbers)
                     sector = SectorResult(number, numbers.stop - 1, blocks,
-                                          warning="Разрешённые ключи не подошли")
+                                          key_a="Известные варианты отклонены",
+                                          key_b="Известные варианты отклонены")
             except ConnectionFailure:
                 raise
             except IssuerError as exc:
@@ -536,63 +622,125 @@ class DiagnosticEngine:
                                for b in sector_blocks(number, sectors))
                 pair = self._card_record[1][number] if self._card_record else (None, None)
                 sector = SectorResult(number, blocks[-1].number, blocks, warning=str(exc),
-                                      key_a_value=pair[0], key_b_value=pair[1])
+                                      key_a_value=pair[0], key_b_value=pair[1],
+                                      key_a_origin="DPAPI" if pair[0] else "UNKNOWN",
+                                      key_b_origin="DPAPI" if pair[1] else "UNKNOWN")
+                report = replace(report, errors=report.errors + (f"Сектор {number}: {exc}",))
             report = replace(report, sectors=report.sectors + (sector,))
             self._emit(report, f"Сектор {number + 1}/{sectors}")
         if self.reader.identify() != card:
             return replace(report, state="PARTIAL",
                            reason="Карта снята или заменена после чтения секторов")
+        if report.errors:
+            return replace(report, state="PARTIAL",
+                           reason="Часть секторных проверок завершилась ошибкой оборудования или разбора ответа")
+        if report.read_blocks == 0 and not report.verified_a and not report.verified_b:
+            return replace(report, state="PARTIAL",
+                           reason="Блоки не прочитаны: известные ключи не подошли; "
+                                  "содержимое и ACL обычным способом не определены")
         return replace(report, state="COMPLETED")
 
     def _diagnose_magic(self, card: Card, report: DiagnosticReport) -> DiagnosticReport:
         report = self._diagnose_classic(card, report, 16)
-        if report.state != "COMPLETED" or report.stored_status or not hasattr(
-                self.reader, "read_magic_sector"):
+        if report.state not in {"COMPLETED", "PARTIAL"}:
             return report
+        if self.reader.identify() != card:
+            return replace(report, state="PARTIAL",
+                           reason="Карта снята или заменена до проверки Magic backdoor")
+        if not hasattr(self.reader, "read_magic_sector"):
+            return replace(report, state="PARTIAL", backdoor_status="NOT_TESTED",
+                           reason="Адаптер считывателя не поддерживает проверку Magic backdoor")
+        report = replace(report, state="READING_SECTORS", reason="")
+        self._emit(report, "Проверяем аппаратное чтение Magic Gen1a…")
         sectors = list(report.sectors)
         for number, sector in enumerate(sectors):
             if self.stop():
                 return replace(report, state="CANCELLED", reason="Остановлено оператором")
             try:
                 raw = self.reader.read_magic_sector(card, number)
+            except BackdoorUnavailable as exc:
+                if self.reader.identify() != card:
+                    return replace(report, state="PARTIAL", backdoor_status="ERROR",
+                                   backdoor_method="hf mf cgetsc",
+                                   reason="Карта снята или заменена при проверке Magic backdoor",
+                                   errors=report.errors + ("Карта снята или заменена",))
+                return replace(report, state="PARTIAL", backdoor=False,
+                               backdoor_status="UNAVAILABLE", backdoor_method="hf mf cgetsc",
+                               reason=str(exc), errors=report.errors + (str(exc),))
+            except BackdoorAmbiguous as exc:
+                if self.reader.identify() != card:
+                    return replace(report, state="PARTIAL", backdoor_status="ERROR",
+                                   backdoor_method="hf mf cgetsc",
+                                   reason="Карта снята или заменена при проверке Magic backdoor",
+                                   errors=report.errors + ("Карта снята или заменена",))
+                return replace(report, state="PARTIAL", backdoor_status="AMBIGUOUS",
+                               backdoor_method="hf mf cgetsc", reason=str(exc),
+                               errors=report.errors + (str(exc),))
             except ConnectionFailure as exc:
-                return replace(report, state="PARTIAL", reason=str(exc))
+                return replace(report, state="PARTIAL", backdoor_status="ERROR",
+                               backdoor_method="hf mf cgetsc", reason=str(exc),
+                               errors=report.errors + (str(exc),))
             except IssuerError as exc:
                 if self.reader.identify() != card:
                     return replace(report, state="PARTIAL",
+                                   backdoor_status="ERROR", backdoor_method="hf mf cgetsc",
                                    reason="Карта снята или заменена при чтении Magic backdoor")
-                return replace(report, warnings=report.warnings +
-                               ("Magic backdoor недоступен: " + str(exc),))
+                return replace(report, state="PARTIAL", backdoor_status="ERROR",
+                               backdoor_method="hf mf cgetsc", reason=str(exc),
+                               errors=report.errors + (str(exc),))
             if set(raw) != set(range(number * 4, number * 4 + 4)) or any(
                     not re.fullmatch(r"[0-9A-F]{32}", value) for value in raw.values()):
-                return replace(report, state="PARTIAL",
-                               reason=f"Magic backdoor: ответ сектора {number} неполный.")
-            if number == 0 and not raw[0].startswith(card.uid):
-                return replace(report, state="PARTIAL",
-                               reason="Magic backdoor: блок 0 не соответствует UID.")
+                reason = f"Magic backdoor: ответ сектора {number} неполный."
+                return replace(report, state="PARTIAL", backdoor_status="AMBIGUOUS",
+                               backdoor_method="hf mf cgetsc", reason=reason,
+                               errors=report.errors + (reason,))
+            if number == 0:
+                block0 = bytes.fromhex(raw[0])
+                if (not raw[0].startswith(card.uid) or len(card.uid) != 8 or
+                        block0[4] != block0[0] ^ block0[1] ^ block0[2] ^ block0[3]):
+                    reason = "Magic backdoor: UID или контрольный байт блока 0 не совпадает."
+                    return replace(report, state="PARTIAL", backdoor_status="AMBIGUOUS",
+                                   backdoor_method="hf mf cgetsc", reason=reason,
+                                   errors=report.errors + (reason,))
             trailer = raw[number * 4 + 3]
             acl, gpb = trailer[12:18], trailer[18:20]
             try:
                 conditions = acl_conditions(acl)
             except IssuerError:
                 conditions = None
-            blocks = tuple(
-                block if block.data is not None or block.access.startswith("ACL доступен") else
-                BlockResult(block.number, block.kind,
-                            None if block.kind == "Трейлер" else raw[block.number],
-                            "ACL доступен через Magic backdoor; штатная аутентификация не подтверждена"
-                            if block.kind == "Трейлер" else
-                            "Прочитано через Magic backdoor; штатный доступ не подтверждён",
-                            _ascii(raw[block.number]) if block.kind != "Трейлер" else "")
-                for block in sector.blocks)
+            blocks = []
+            for block in sector.blocks:
+                normal = block.method == "MIFARE_AUTH"
+                method = "MIFARE_AUTH+MAGIC_BACKDOOR" if normal else "MAGIC_BACKDOOR"
+                if block.kind == "Трейлер":
+                    access = (block.access + "; Magic backdoor также проверен" if normal else
+                              "ACL доступен через Magic backdoor; обычная аутентификация не подтверждена")
+                    blocks.append(replace(block, access=access, method=method))
+                elif normal:
+                    blocks.append(replace(block, access=block.access + "; Magic backdoor также проверен",
+                                          method=method))
+                else:
+                    access = ("Чтение запрещено ACL; прочитано через Magic backdoor"
+                              if block.access == "Чтение запрещено ACL" else
+                              "Прочитано через Magic backdoor; обычная аутентификация не подтверждена")
+                    blocks.append(BlockResult(block.number, block.kind, raw[block.number],
+                                              access, _ascii(raw[block.number]), method))
+            mismatch = bool(sector.acl and (sector.acl != acl or sector.gpb != gpb))
             sectors[number] = replace(
-                sector, blocks=blocks, acl=sector.acl or acl, gpb=sector.gpb or gpb,
+                sector, blocks=tuple(blocks), acl=sector.acl or acl, gpb=sector.gpb or gpb,
                 conditions=sector.conditions or conditions,
                 warning="; ".join(filter(None, (sector.warning,
-                    "Magic backdoor: это чтение не подтверждает Key A/B и защиту от клонирования"))))
-            report = replace(report, sectors=tuple(sectors))
+                    "ACL/GPB обычного и аппаратного чтения различаются" if mismatch else "",
+                    "Magic backdoor не подтверждает Key A/B и защиту от клонирования"))))
+            report = replace(report, sectors=tuple(sectors), backdoor=None,
+                             backdoor_status="PARTIAL_READ", backdoor_method="hf mf cgetsc --sec 0..15",
+                             errors=report.errors + ((f"Сектор {number}: ACL/GPB различаются",)
+                                                     if mismatch else ()))
             self._emit(report, f"Magic backdoor: сектор {number + 1}/16")
-        return report
+        return replace(report, backdoor=True, backdoor_status="AVAILABLE",
+                       state="PARTIAL" if report.errors else "COMPLETED",
+                       reason="Аппаратное чтение выполнено, но часть проверок дала ошибку"
+                       if report.errors else "")
 
     def run(self) -> DiagnosticReport:
         self._card_record = None
@@ -627,6 +775,8 @@ class DiagnosticEngine:
                         if info_uid and "".join(info_uid.group(1).split()).upper() != card.uid:
                             return replace(report, state="PARTIAL",
                                            reason="Карта сменилась во время hf 14a info")
+                        if info_uid is None:
+                            raise IssuerError("hf 14a info не подтвердил UID той же карты")
                         magic_14a, prng_14a = parse_hardware_features(info_14a)
                         report = replace(report, magic_capabilities=magic_14a, prng=prng_14a)
                     else:
@@ -647,24 +797,31 @@ class DiagnosticEngine:
                         if info_uid and "".join(info_uid.group(1).split()).upper() != card.uid:
                             return replace(report, state="PARTIAL",
                                            reason="Карта сменилась во время hf mf info")
+                        if info_uid is None:
+                            raise IssuerError("hf mf info не подтвердил UID той же карты")
                         fingerprint = re.search(r"--- Fingerprint\s*\r?\n\[\+\]\s*([^\r\n]+)", info, re.I)
                         manufacturer = (fingerprint.group(1).strip().split()[0]
                                         if fingerprint and re.match(r"^(?:NXP|Fudan|Infineon|STMicroelectronics)\b",
                                                                     fingerprint.group(1).strip(), re.I)
                                         else "Не определён")
-                        backdoor = bool(re.search(r"Backdoor key\.{2,}\s*[0-9A-F]{12}", info, re.I))
+                        backdoor_reported = bool(re.search(
+                            r"^\[\+\]\s*Backdoor key\.{2,}\s*[0-9A-F]{12}\b", info, re.I | re.M))
                         magic_mf, prng_mf = parse_hardware_features(info)
                         magic = magic_14a or magic_mf
                         prng = prng_14a or prng_mf
                         report = replace(report,
                             fingerprint=fingerprint.group(1).strip() if fingerprint else None,
                             manufacturer=manufacturer,
-                            backdoor=backdoor,
+                            backdoor_reported=backdoor_reported,
+                            backdoor_status="REPORTED_NOT_TESTED" if backdoor_reported else "NOT_TESTED",
+                            backdoor_method="hf mf info: сообщение Iceman, доступ не проверен"
+                            if backdoor_reported else None,
                             magic_capabilities=magic,
                             prng=prng,
                             warnings=report.warnings + (("Производитель не определён Iceman",)
                                                          if manufacturer == "Не определён" else ()) +
-                                     (("Обнаружены признаки backdoor",) if backdoor else ()) +
+                                     (("Iceman сообщил о Fudan backdoor; аппаратное чтение не проверялось",)
+                                      if backdoor_reported else ()) +
                                      (("Обнаружены признаки Magic-карты",)
                                       if magic or (fingerprint and
                                                    re.search(r"Magic|Gen1|CUID", fingerprint.group(1), re.I))

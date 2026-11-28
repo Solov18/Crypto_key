@@ -42,7 +42,7 @@ class AdapterTests(unittest.TestCase):
 
     def test_fudan_requires_batch_reference_not_uid(self):
         observation = MediaObservation("ISO14443-A", uid="12345678", sak="08",
-                                       fingerprint="Fudan FM11RF08S 0590", backdoor=True)
+                                       fingerprint="Fudan FM11RF08S 0590", backdoor_reported=True)
         _, blocked = select_adapter(observation)
         self.assertEqual(blocked.adapter_id, "FUDAN_CLASSIC_1K")
         self.assertEqual(blocked.write.status, UNAVAILABLE)
@@ -108,7 +108,7 @@ class AdapterTests(unittest.TestCase):
             def read_magic_sector(self, card, sector):
                 assert card == self.card
                 return {n: ("C0DE000000060870FF69C0DE00000001" if n % 4 == 3 else
-                            "9671313A" + "00" * 12 if n == 0 else
+                            "9671313AEC" + "00" * 11 if n == 0 else
                             "00" * 16) for n in range(sector * 4, sector * 4 + 4)}
 
         reader = UnknownMagicKeys()

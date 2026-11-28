@@ -24,21 +24,25 @@ def report_from_issue(result: IssueResult) -> DiagnosticReport:
         for number in range(proof.number * 4, trailer):
             if number == 0:
                 blocks.append(BlockResult(number, "UID", data=result.block0_data,
-                                          access="Блок 0 сохранён; UID подтверждён после записи"))
+                                          access="Блок 0 сохранён; UID подтверждён после записи",
+                                          method="PREFLIGHT_AND_FINAL"))
             elif number in proof.denied_data_blocks:
-                blocks.append(BlockResult(number, "Данные", access="Чтение запрещено ACL"))
+                blocks.append(BlockResult(number, "Данные", access="Чтение запрещено ACL",
+                                          method="ISSUANCE_VERIFY"))
             else:
                 blocks.append(BlockResult(number, "Данные",
-                                          access="До записи пустой; отдельное чтение после записи не проверено, запрет следует из ACL"))
+                                          access="До записи пустой; отдельное чтение после записи не проверено, запрет следует из ACL",
+                                          method="PREFLIGHT_AND_ACL"))
         blocks.append(BlockResult(trailer, "Трейлер",
-                                  access="ACL доступен; Key A/B подтверждены"))
+                                  access="ACL доступен; Key A/B подтверждены", method="MIFARE_AUTH"))
         sectors.append(SectorResult(
             proof.number, trailer, tuple(blocks),
             key_a="Успешная аутентификация", key_b="Успешная аутентификация",
             acl=proof.acl, gpb=proof.gpb, conditions=acl_conditions(proof.acl),
             warning="" if len(proof.denied_data_blocks) == len(proof.empty_data_blocks) else
                     "Отдельное чтение выполнено для одного блока; остальные ограничены ACL.",
-            key_a_value=proof.key_a, key_b_value=proof.key_b))
+            key_a_value=proof.key_a, key_b_value=proof.key_b,
+            key_a_origin="DPAPI", key_b_origin="DPAPI"))
     magic = result.profile == MAGIC_GEN1A_TEST
     return DiagnosticReport(
         state="COMPLETED", source="ISSUANCE", uid=result.uid, model="MIFARE Classic 1K Magic Gen1a" if magic

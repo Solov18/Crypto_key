@@ -1,0 +1,105 @@
+"""Diagnostic facts remain distinct from inferred capabilities and missing keys."""
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+from cardissuer.diagnostics import DiagnosticEngine
+from cardissuer.model import ConnectionFailure, Settings
+from cardissuer.reader import BackdoorAmbiguous, BackdoorUnavailable
+from tests.test_diagnostics import DiagnosticReader
+
+
+class UnknownMagicReader(DiagnosticReader):
+    def __init__(self, failure: str | None = None):
+        super().__init__(fingerprint=False, magic="Gen 1a", prng="weak")
+        self.failure = failure
+
+    def _command(self, command):
+        if command.startswith("hf mf fchk"):
+            self.commands.append(command)
+            return 0, "[!] No keys found\n"
+        return super()._command(command)
+
+    def read_magic_sector(self, card, sector):
+        self.commands.append(f"hf mf cgetsc --sec {sector}")
+        if self.failure == "midway" and sector == 8:
+            raise BackdoorAmbiguous("Ответ сектора 8 неполный")
+        if self.failure == "unavailable":
+            raise BackdoorUnavailable("Magic backdoor недоступен")
+        if self.failure == "ambiguous":
+            raise BackdoorAmbiguous("Ответ неполный")
+        if self.failure == "timeout":
+            raise ConnectionFailure("COM3: истекло время ответа")
+        if self.failure == "changed":
+            self.card = None
+            raise BackdoorAmbiguous("Карта сменилась")
+        return {number: ("C0DE000000060870FF69C0DE00000001" if number % 4 == 3 else
+                         "9671313AEC" + "00" * 11 if number == 0 else "00" * 16)
+                for number in range(sector * 4, sector * 4 + 4)}
+
+
+class EvidenceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.settings = Settings.load(Path(__file__).resolve().parents[1] / "demo.config.json")
+
+    def run_reader(self, failure=None):
+        reader = UnknownMagicReader(failure)
+        return reader, DiagnosticEngine(reader, self.settings).run()
+
+    def test_magic_hardware_64_normal_zero_are_separate_facts(self):
+        reader, report = self.run_reader()
+        self.assertEqual(report.state, "COMPLETED")
+        self.assertFalse(report.coverage_complete)
+        self.assertEqual((report.normal_read_blocks, report.hardware_read_blocks,
+                          report.read_blocks), (0, 64, 64))
+        self.assertEqual((report.backdoor, report.backdoor_status), (True, "AVAILABLE"))
+        self.assertEqual(report.backdoor_method, "hf mf cgetsc --sec 0..15")
+        self.assertEqual(report.sectors[13].acl, "0870FF")
+        self.assertEqual(report.sectors[13].gpb, "69")
+        self.assertEqual(report.sectors[13].key_a_origin, "UNKNOWN")
+        self.assertIsNone(report.sectors[13].key_a_value)
+        self.assertEqual(report.sectors[13].blocks[0].method, "MAGIC_BACKDOOR")
+        self.assertEqual(dict((field, status) for field, status, _ in report.evidence)["Backdoor"],
+                         "AVAILABLE")
+        self.assertFalse(any(" cset" in command or " wr" in command for command in reader.commands))
+
+    def test_negative_ambiguous_and_timeout_are_not_success(self):
+        for failure, expected in (("unavailable", "UNAVAILABLE"),
+                                  ("ambiguous", "AMBIGUOUS"), ("timeout", "ERROR")):
+            with self.subTest(failure=failure):
+                _, report = self.run_reader(failure)
+                self.assertEqual(report.state, "PARTIAL")
+                self.assertEqual(report.backdoor_status, expected)
+                self.assertEqual(report.hardware_read_blocks, 0)
+                self.assertEqual(report.read_blocks, 0)
+                self.assertTrue(report.reason)
+                self.assertTrue(report.errors)
+
+    def test_fudan_info_marker_is_not_confirmed_backdoor_read(self):
+        reader = DiagnosticReader(fingerprint=True, backdoor=True)
+        report = DiagnosticEngine(reader, self.settings).run()
+        self.assertEqual(report.adapter.adapter_id, "FUDAN_CLASSIC_1K")
+        self.assertEqual(report.backdoor_status, "REPORTED_NOT_TESTED")
+        self.assertIsNone(report.backdoor)
+        self.assertEqual(report.hardware_read_blocks, 0)
+        self.assertEqual(report.normal_read_blocks, 64)
+
+    def test_card_change_is_not_reported_as_ambiguous_magic(self):
+        _, report = self.run_reader("changed")
+        self.assertEqual(report.state, "PARTIAL")
+        self.assertEqual(report.backdoor_status, "ERROR")
+        self.assertIn("снята или заменена", report.reason)
+
+    def test_partial_hardware_read_never_claims_complete_backdoor(self):
+        _, report = self.run_reader("midway")
+        self.assertEqual(report.state, "PARTIAL")
+        self.assertEqual(report.backdoor_status, "AMBIGUOUS")
+        self.assertIsNone(report.backdoor)
+        self.assertEqual(report.hardware_read_blocks, 32)
+        self.assertEqual(report.normal_read_blocks, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

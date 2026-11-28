@@ -280,14 +280,17 @@ class Window:
             self.block_tree.pack(side="left", fill="both", expand=True)
             self.keys_tree = ttk.Treeview(keys_panel, show="headings", height=2,
                                           columns=("sector", "a", "check_a", "b", "check_b", "acl", "gpb"))
-            for key, label, width in (("sector", "Сектор", 55), ("a", "Key A", 106),
-                                      ("check_a", "Проверка A", 105), ("b", "Key B", 106),
-                                      ("check_b", "Проверка B", 105), ("acl", "ACL", 72),
+            for key, label, width in (("sector", "Сектор", 55), ("a", "Key A", 150),
+                                      ("check_a", "Проверка A", 185), ("b", "Key B", 150),
+                                      ("check_b", "Проверка B", 185), ("acl", "ACL", 72),
                                       ("gpb", "GPB", 48)):
                 self.keys_tree.heading(key, text=label, anchor="w")
                 self.keys_tree.column(key, width=width, minwidth=width, anchor="w")
             keys_scroll = ttk.Scrollbar(keys_panel, orient="vertical", command=self.keys_tree.yview)
-            self.keys_tree.configure(yscrollcommand=keys_scroll.set)
+            keys_scroll_x = ttk.Scrollbar(keys_panel, orient="horizontal", command=self.keys_tree.xview)
+            self.keys_tree.configure(yscrollcommand=keys_scroll.set,
+                                     xscrollcommand=keys_scroll_x.set)
+            keys_scroll_x.pack(side="bottom", fill="x")
             keys_scroll.pack(side="right", fill="y")
             self.keys_tree.pack(fill="both", expand=True)
             ttk.Button(keys_panel, text="Копировать всю таблицу", command=self._copy_key_table).pack(anchor="e", pady=5)
@@ -614,42 +617,59 @@ class Window:
         self.adapter_info.set(report.adapter.summary() if report.adapter else "")
         title = ("ИДЁТ ДИАГНОСТИКА — НЕ УБИРАЙТЕ КАРТУ" if report.state in
                  {"DETECTING", "IDENTIFIED", "READING_SECTORS"} else
-                 "ДИАГНОСТИКА ЗАВЕРШЕНА" if report.state == "COMPLETED" else
+                 "ДИАГНОСТИКА ЗАВЕРШЕНА ПОЛНОСТЬЮ" if report.coverage_complete else
+                 "ДИАГНОСТИКА ЗАВЕРШЕНА — ДАННЫЕ ЧАСТИЧНЫЕ" if report.state == "COMPLETED" else
                  "ДИАГНОСТИКА ЗАВЕРШЕНА ЧАСТИЧНО" if report.state == "PARTIAL" else
                  "ДИАГНОСТИКА ОСТАНОВЛЕНА" if report.state == "CANCELLED" else
                  "ОШИБКА ДИАГНОСТИКИ")
         self.card_title.set(title)
         memory = (report.block_count * (16 if report.sector_count else 4)) if report.block_count else None
+        backdoor_label = {
+            "AVAILABLE": "проверен и доступен",
+            "PARTIAL_READ": "прочитана только часть секторов",
+            "UNAVAILABLE": "проверен, недоступен",
+            "AMBIGUOUS": "ответ неоднозначен",
+            "ERROR": "ошибка проверки",
+            "REPORTED_NOT_TESTED": "Iceman сообщил, доступ не проверен",
+            "NOT_TESTED": "не проверялся",
+        }.get(report.backdoor_status, "не определён")
         self.card_info.set(
             f"UID: {report.uid or '—'}    Тип: {report.model}    "
             f"Производитель: {report.manufacturer}")
         self.hardware_info.set(
             f"Признаки: Magic {report.magic_capabilities or 'не определено'}    "
             f"PRNG {report.prng or 'не определён'}    "
-            f"Backdoor: {'обнаружен' if report.backdoor else 'не подтверждён'}")
+            f"Backdoor: {backdoor_label}")
         self.diagnostic_stats.set(
             f"Протокол: {report.protocol}    UID: {len(report.uid) // 2 if report.uid else '—'} байт    "
             f"ATQA: {report.atqa or '—'}    SAK: {report.sak or '—'}    "
-            f"Память: {memory if memory is not None else '—'} байт    "
-            f"Прочитано: {report.read_blocks}    Недоступно: {report.inaccessible_blocks}")
+            f"Память: {memory if memory is not None else '—'} байт "
+            f"({'подтверждена чтением' if report.read_blocks == report.block_count and report.block_count else 'геометрия по SAK'})\n"
+            f"Блоки: {report.read_blocks}/{report.block_count or '—'}; обычное чтение: {report.normal_read_blocks}; "
+            f"аппаратное: {report.hardware_read_blocks}; недоступно: {report.inaccessible_blocks}; "
+            f"ошибки: {len(report.errors)}; "
+            f"проверка ключей: {report.verified_a + report.verified_b}/{report.sector_count * 2 if report.sectors else '—'}")
         if report.sectors:
-            errors = [str(s.number) for s in report.sectors if s.warning or
-                      (report.stored_status and not s.protected)]
+            mismatches = [str(s.number) for s in report.sectors
+                          if report.stored_status and not s.protected]
             self.diagnostic_summary.set(
                 f"Key A подтверждено: {report.verified_a}/{len(report.sectors)}    "
                 f"Key B подтверждено: {report.verified_b}/{len(report.sectors)}    "
                 f"Секторов с защитой 0870FF: {report.protected_sectors}/{len(report.sectors)}    "
-                f"Ошибки: {', '.join(errors) if errors else 'нет'}")
+                f"Несоответствия выданной карты: {', '.join(mismatches) if mismatches else 'нет'}")
         else:
             self.diagnostic_summary.set("")
         self.diagnostic_notice.set(
-            "Данные блоков не прочитаны: известные ключи не дали доступа. Содержимое карты не определено."
-            if report.state == "COMPLETED" and report.read_blocks == 0 and report.inaccessible_blocks else
+            (report.reason or "Блоки не прочитаны; содержимое карты не определено.")
+            if report.read_blocks == 0 and report.inaccessible_blocks else
+            f"Частичный результат: {report.reason}" if report.state == "PARTIAL" and report.reason else
+            "Аппаратное содержимое прочитано; значения Key A/B и обычная аутентификация подтверждены не для всех секторов."
+            if report.state == "COMPLETED" and report.sectors and not report.coverage_complete else
             "Выберите сектор слева: доступные данные блоков появятся справа."
             if report.sectors or report.pages else "")
         self.diagnostic_notice_label.configure(
-            fg=RED if report.state == "COMPLETED" and report.read_blocks == 0
-            and report.inaccessible_blocks else INK)
+            fg=RED if report.state in {"PARTIAL", "ERROR"} or
+            (report.read_blocks == 0 and report.inaccessible_blocks) else INK)
         self.tree.delete(*self.tree.get_children())
         self.block_tree.delete(*self.block_tree.get_children())
         self.keys_tree.delete(*self.keys_tree.get_children())
@@ -658,8 +678,11 @@ class Window:
                      sector.key_a == "Успешная аутентификация" and
                      sector.key_b == "Успешная аутентификация" and sector.acl == "0870FF" else
                      "Защищён · ACL 0870FF" if sector.protected else
-                     "ACL " + sector.acl if sector.acl else
-                     "Требуется ключ" if all(b.data is None for b in sector.blocks) else
+                     "ACL " + sector.acl +
+                     (" (аппаратно)" if any("MAGIC_BACKDOOR" in b.method for b in sector.blocks)
+                      and not any("MIFARE_AUTH" in b.method for b in sector.blocks) else "")
+                     if sector.acl else
+                     "Ключи неизвестны" if all(b.data is None for b in sector.blocks) else
                      "Частично прочитан")
             self.tree.insert("", "end", iid=str(sector.number), values=(
                 f"{sector.number:02d}", state,
@@ -667,9 +690,9 @@ class Window:
                  if report.source == "ISSUANCE" else
                  f"{sum(b.data is not None or b.access.startswith('ACL доступен') for b in sector.blocks)}/{len(sector.blocks)} блоков")))
             self.keys_tree.insert("", "end", iid=f"k:{sector.number}", values=(
-                f"{sector.number:02d}", sector.key_a_value or "Ключ отсутствует в хранилище",
+                f"{sector.number:02d}", sector.key_a_value or "Значение неизвестно",
                 "Успешно" if sector.key_a == "Успешная аутентификация" else sector.key_a,
-                sector.key_b_value or "Ключ отсутствует в хранилище",
+                sector.key_b_value or "Значение неизвестно",
                 "Успешно" if sector.key_b == "Успешная аутентификация" else sector.key_b,
                 sector.acl or "—", sector.gpb or "—"))
         for page in report.pages:
@@ -800,9 +823,10 @@ class Window:
             rights = " / ".join(f"Группа {i}: {bits:03b}" for i, bits in
                                 enumerate(sector.conditions)) if sector.conditions else "ACL недоступен"
             self.detail.set(
-                f"Сектор {sector.number}: Key A {sector.key_a_value or 'Ключ отсутствует в хранилище'} "
-                f"— {sector.key_a}; Key B {sector.key_b_value or 'Ключ отсутствует в хранилище'} "
-                f"— {sector.key_b}; ACL {sector.acl or '—'} "
+                f"Сектор {sector.number}: Key A {sector.key_a_value or 'значение неизвестно'} "
+                f"[{sector.key_a_origin}] — {sector.key_a}; "
+                f"Key B {sector.key_b_value or 'значение неизвестно'} "
+                f"[{sector.key_b_origin}] — {sector.key_b}; ACL {sector.acl or '—'} "
                 f"({'соответствует 0870FF' if sector.acl == '0870FF' else 'не подтверждён'}), "
                 f"GPB {sector.gpb or '—'}; {rights}. {sector.warning}")
             self.diagnostic_tabs.select(0)
@@ -821,7 +845,7 @@ class Window:
         sector = next((s for s in self.diagnostic_report.sectors if s.number == int(selected[0])), None)
         value = (sector.key_a_value if kind == "A" else sector.key_b_value) if sector else None
         if not value:
-            self.status.set("Ключ отсутствует в хранилище.")
+            self.status.set("Значение ключа неизвестно.")
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(value)
@@ -833,8 +857,8 @@ class Window:
         lines = ["Сектор\tKey A\tПроверка A\tKey B\tПроверка B\tACL\tGPB"]
         for sector in self.diagnostic_report.sectors:
             lines.append("\t".join((str(sector.number),
-                                    sector.key_a_value or "Ключ отсутствует в хранилище", sector.key_a,
-                                    sector.key_b_value or "Ключ отсутствует в хранилище", sector.key_b,
+                                    sector.key_a_value or "Значение неизвестно", sector.key_a,
+                                    sector.key_b_value or "Значение неизвестно", sector.key_b,
                                     sector.acl or "—", sector.gpb or "—")))
         self.root.clipboard_clear()
         self.root.clipboard_append("\n".join(lines))

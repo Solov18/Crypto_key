@@ -44,7 +44,9 @@ class DiagnosticReader:
         if command == "hf mf info":
             fingerprint = ("[=] --- Fingerprint\n[+] Fudan FM11RF08S 0590\n"
                            if self.fingerprint else "[=] Manufacturer unknown\n")
-            return 0, fingerprint + ("[+] Backdoor key........ C0DE00000006\n" if self.backdoor else "")
+            uid = " ".join(self.card.uid[i:i + 2] for i in range(0, 8, 2))
+            return 0, f"[+] UID: {uid}\n" + fingerprint + (
+                "[+] Backdoor key........ C0DE00000006\n" if self.backdoor else "")
         if command == "hf 14a info":
             output = f"[+] UID: {' '.join(self.card.uid[i:i+2] for i in range(0, 8, 2))}\n"
             if self.magic:
@@ -170,7 +172,7 @@ class DiagnosticTests(unittest.TestCase):
                                       ProductionStore(Path(folder) / "empty.dpapi")).run()
         self.assertEqual(report.state, "COMPLETED")
         self.assertIsNone(report.stored_status)
-        self.assertIn("отсутствуют в хранилище", " ".join(report.warnings))
+        self.assertIn("значения Key A/B неизвестны", " ".join(report.warnings))
         self.assertEqual(report.sectors[0].key_a_value, "FFFFFFFFFFFF")
 
     def test_classic_1k_unknown_manufacturer_and_backdoor_continue(self):
@@ -179,7 +181,8 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(report.state, "COMPLETED")
         self.assertEqual(report.uid, "9671313A")
         self.assertEqual(report.manufacturer, "Не определён")
-        self.assertTrue(report.backdoor)
+        self.assertIsNone(report.backdoor)
+        self.assertEqual(report.backdoor_status, "REPORTED_NOT_TESTED")
         self.assertEqual(len(report.sectors), 16)
         self.assertEqual(report.read_blocks, 64)
         self.assertEqual(report.sectors[0].acl, "FF0780")
@@ -300,10 +303,11 @@ class DiagnosticTests(unittest.TestCase):
                 return super()._command(command)
         reader = UnknownKeys()
         report, _ = self.run_engine(reader)
-        self.assertEqual(report.state, "COMPLETED")
+        self.assertEqual(report.state, "PARTIAL")
         self.assertEqual(len(report.sectors), 16)
         self.assertFalse(any("hf mf rdsc" in c for c in reader.commands))
         self.assertEqual(report.inaccessible_blocks, 64)
+        self.assertIn("Блоки не прочитаны", report.reason)
 
     def test_next_card_can_be_diagnosed_without_restart(self):
         reader = DiagnosticReader()

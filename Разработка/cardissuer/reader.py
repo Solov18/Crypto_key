@@ -160,6 +160,14 @@ class ReadDenied(IssuerError):
     """Authentication succeeded, but the ACL rejected a normal block read."""
 
 
+class BackdoorUnavailable(IssuerError):
+    """Iceman explicitly reported that the Magic read mechanism is unavailable."""
+
+
+class BackdoorAmbiguous(IssuerError):
+    """A Magic read returned no complete, trustworthy sector image."""
+
+
 @dataclass(frozen=True)
 class CardIdentity:
     fingerprint: str
@@ -327,8 +335,13 @@ class ProxmarkReader:
         code, output = self._command(f"hf mf cgetsc --sec {sector}")
         rows = [(int(number), "".join(data.split()).upper()) for number, data in ROWS.findall(output)]
         expected = set(range(sector * 4, sector * 4 + 4))
-        if code != 0 or NEGATIVE.search(output) or len(rows) != 4 or {n for n, _ in rows} != expected:
-            raise IssuerError(f"Magic Gen1a: сектор {sector} не прочитан полностью.")
+        if code != 0 or NEGATIVE.search(output):
+            if re.search(r"(?:not|non)[ -]?(?:magic|gen1a)|(?:magic|backdoor).{0,30}(?:not supported|unavailable|failed)",
+                         output, re.I):
+                raise BackdoorUnavailable(f"Magic Gen1a: аппаратное чтение сектора {sector} недоступно.")
+            raise BackdoorAmbiguous(f"Magic Gen1a: Iceman не подтвердил аппаратное чтение сектора {sector}.")
+        if len(rows) != 4 or {n for n, _ in rows} != expected:
+            raise BackdoorAmbiguous(f"Magic Gen1a: сектор {sector} прочитан неполностью или неоднозначно.")
         if self.identify() != card:
             raise IssuerError("Magic Gen1a: карта сменилась после чтения сектора.")
         return dict(rows)
