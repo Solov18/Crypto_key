@@ -150,7 +150,9 @@ class Window:
                  anchor="w").pack(fill="x")
         tk.Label(product, text="Домофонные ключи · Dtel", font=(UI_FONT, 9), bg=NAVY,
                  fg="#b7c9d4", anchor="w").pack(fill="x")
-        mode = "ДЕМО · ВИРТУАЛЬНАЯ КАРТА" if self.demo else "PROXMARK3 · ПРОФИЛЬ SL1"
+        mode = ("ДЕМО · ВИРТУАЛЬНАЯ КАРТА" if self.demo else
+                "ТЕСТ ОДНОЙ КАРТЫ · 5E70303D" if self.production and self.production.trial_uid else
+                "PROXMARK3 · ПРОФИЛЬ SL1")
         tk.Label(header, text=mode, font=(UI_FONT, 10, "bold"), bg="#23445b",
                  fg="#bbfff4", padx=13, pady=8).pack(side="right")
 
@@ -209,11 +211,16 @@ class Window:
         if self.production:
             self.workflow_panel = tk.Frame(body, bg=PANEL, padx=28, pady=18)
             self.workflow_panel.pack(fill="both", expand=True, pady=(0, 8))
-            tk.Label(self.workflow_panel, text="Массовая выдача", bg=PANEL, fg=INK,
+            trial = bool(self.production.trial_uid)
+            tk.Label(self.workflow_panel, text="Испытание одной карты" if trial else "Массовая выдача", bg=PANEL, fg=INK,
                      font=(UI_FONT, 18, "bold"), anchor="w").pack(fill="x", pady=(0, 12))
-            for step in ("1   Уберите ключ со считывателя и нажмите «Начать выдачу»",
-                         "2   Дождитесь надписи «Приложите ключ», затем приложите один ключ",
-                         "3   После надписи «Ключ готов» уберите ключ и дождитесь следующего"):
+            steps = ("1   Уберите карту со считывателя и нажмите «Начать выдачу»",
+                     "2   Дождитесь надписи «Приложите ключ» и приложите карту 5E70303D",
+                     "3   Дождитесь проверки всех секторов и отчёта; затем уберите карту") if trial else (
+                     "1   Уберите ключ со считывателя и нажмите «Начать выдачу»",
+                     "2   Дождитесь надписи «Приложите ключ», затем приложите один ключ",
+                     "3   После надписи «Ключ готов» уберите ключ и дождитесь следующего")
+            for step in steps:
                 tk.Label(self.workflow_panel, text=step, bg=PANEL, fg=INK,
                          font=(UI_FONT, 12), anchor="w").pack(fill="x", pady=5)
             self.diagnostic_area = ttk.Frame(body)
@@ -331,7 +338,8 @@ class Window:
             self.stop.pack(side="left", padx=7)
         if self.production:
             self.production_start = ttk.Button(actions, text="Начать выдачу", style="Primary.TButton",
-                                               command=self._start_issuance)
+                                               command=(lambda: self._start_issuance(single=True))
+                                               if self.production and self.production.trial_uid else self._start_issuance)
             self.production_start.pack(side="left", padx=7)
             self.production_stop = ttk.Button(actions, text="Остановить после текущей карты",
                                               command=self._stop_issuance)
@@ -375,6 +383,16 @@ class Window:
                         "Готово к выдаче. Тип карты определяется автоматически." +
                         (" Эталон старой партии ещё не задан: такие карты будут отклонены."
                          if not state["legacy"]["allowed_data"] else ""))
+                    if self.production.trial_uid:
+                        trial = state.get("trial") or {}
+                        if trial.get("uid") != self.production.trial_uid:
+                            missing.append("Эталон собственной тестовой карты не подготовлен.")
+                        elif state["cards"]:
+                            missing.append("Испытание уже начато; повторная выдача заблокирована.")
+                        self.profile_status.set(
+                            "Тест одной карты UID " + self.production.trial_uid + ". " +
+                            (" ".join(missing) if missing else
+                             "Тестовый SL1 сохранён в отдельном DPAPI. После нажатия начнётся проверка исходного состояния."))
             except IssuerError as exc:
                 missing = [str(exc)]
                 self.profile_status.set(str(exc))
@@ -394,8 +412,9 @@ class Window:
         if self.production:
             enabled[self.production_start] = (not busy and self.connected and self.allow_write and
                                               not self.issuing and not missing)
-            enabled[self.production_stop] = self.issuing and not self.stop_after_current
-            enabled[self.admin_button] = True
+            enabled[self.production_stop] = (self.issuing and not self.stop_after_current and
+                                             not self.production.trial_uid)
+            enabled[self.admin_button] = not bool(self.production.trial_uid)
             enabled[self.export_diag] = self.diagnostic_report is not None and not busy
             if self.connected and self.reconnect.winfo_manager():
                 self.reconnect.pack_forget()
@@ -409,7 +428,7 @@ class Window:
                     self.stop.pack(side="left", padx=7)
             elif self.stop.winfo_manager():
                 self.stop.pack_forget()
-            if self.issuing and not self.stop_after_current:
+            if self.issuing and not self.stop_after_current and not self.production.trial_uid:
                 if not self.production_stop.winfo_manager():
                     self.production_stop.pack(side="left", padx=7)
             elif self.production_stop.winfo_manager():
@@ -900,6 +919,9 @@ class Window:
             self.card_info.set("Уберите ключ с антенны. Дождитесь пустого считывателя и приложите один ключ снова.")
             self.status.set("Ответ считывателя неполный. Ожидаем повторного приложения карты.")
         if action == "production_issue":
+            if self.single_issue:
+                self.stop_after_current = True
+                self.issuing = False
             self.await_removal = True
             self.card_title.set("Ключ не готов")
             self.card_info.set(f"UID {self.seen.uid if self.seen else '—'} · выпуск не завершён")

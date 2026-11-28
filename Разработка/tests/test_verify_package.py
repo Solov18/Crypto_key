@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from cardissuer.model import IssuerError, Settings
-from cardissuer.paths import VERIFY_MARKER, state_dir, verification_root
+from cardissuer.paths import FIRST_ISSUE_MARKER, VERIFY_MARKER, first_issue_root, state_dir, verification_root
 from cardissuer.reader import ProxmarkReader
 
 
@@ -36,6 +36,16 @@ class VerifyPackageTests(unittest.TestCase):
             (bundle / VERIFY_MARKER).write_text("test", encoding="utf-8")
             with patch.object(sys, "frozen", True, create=True), patch.object(sys, "executable", str(root / "app.exe")), patch.object(sys, "_MEIPASS", str(bundle), create=True):
                 self.assertEqual(verification_root(), root)
+                self.assertEqual(state_dir(), root / "state")
+
+    def test_first_issue_state_is_also_isolated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            (bundle / FIRST_ISSUE_MARKER).write_text("test", encoding="utf-8")
+            with patch.object(sys, "frozen", True, create=True), patch.object(sys, "executable", str(root / "app.exe")), patch.object(sys, "_MEIPASS", str(bundle), create=True):
+                self.assertEqual(first_issue_root(), root)
                 self.assertEqual(state_dir(), root / "state")
 
     def test_missing_config_and_client_name_exact_paths(self):

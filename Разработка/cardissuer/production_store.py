@@ -27,6 +27,7 @@ def _new_state() -> dict:
                    "registered": {}, "allowed_data": {}},
         "clean": {"enabled": False, "fingerprints": []},
         "magic_test": {"enabled": False, "template": None},
+        "trial": None,
         "cards": {},
     }
 
@@ -45,6 +46,7 @@ class ProductionStore:
                 raise IssuerError("Версия защищённого профиля не поддерживается.")
             data.pop("admin", None)
             data.setdefault("magic_test", {"enabled": False, "template": None})
+            data.setdefault("trial", None)
             return data
 
     def _save(self, state: dict) -> None:
@@ -173,6 +175,19 @@ class ProductionStore:
                     card["status"] in {"PENDING", "PARTIAL"} for card in state["cards"].values()):
                 raise IssuerError("Эталон Magic нельзя менять во время или после начала выпуска.")
             state["magic_test"] = {"enabled": True, "template": template}
+            self._save(state)
+
+    def set_trial_target(self, uid: str, block0_hash: str) -> None:
+        """Pin one test card after its full read-only template was stored."""
+        if uid != "5E70303D" or len(block0_hash) != 64 or any(
+                ch not in "0123456789abcdef" for ch in block0_hash.lower()):
+            raise IssuerError("Неверный UID или хеш блока 0 тестовой карты.")
+        with self._lock:
+            state = self.snapshot()
+            if (state["trial"] is not None or not state["magic_test"]["enabled"] or
+                    state["cards"]):
+                raise IssuerError("Тестовая карта уже закреплена или профиль не готов.")
+            state["trial"] = {"uid": uid, "block0_hash": block0_hash}
             self._save(state)
 
     def activate(self, profile: str) -> None:

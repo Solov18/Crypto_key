@@ -13,7 +13,7 @@ from cardissuer.ledger import IssuanceRepository
 from cardissuer.service import IssuerService
 from cardissuer.production_store import ProductionStore
 from cardissuer.production import ProductionIssuer
-from cardissuer.paths import verification_root
+from cardissuer.paths import FIRST_ISSUE_UID, first_issue_root, verification_root
 
 ROOT = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 BUNDLE = Path(getattr(sys, "_MEIPASS", ROOT))
@@ -75,13 +75,18 @@ def cli(service: IssuerService, args: argparse.Namespace) -> int:
 def main() -> int:
     parser = parser_for_app()
     args = parser.parse_args()
+    first_issue = first_issue_root() is not None
+    if first_issue and (args.demo or args.check or args.issue or args.lock or args.read_only or
+                        args.allow_write or args.legacy_test_profile or args.config):
+        parser.error("Тест первой выдачи запускается только напрямую через интерфейс.")
     if verification_root() is not None:
         if args.allow_write or args.issue or args.lock:
             parser.error("Проверочная сборка разрешает только чтение и диагностику.")
         args.read_only = True
     command = args.check or args.issue or args.lock
     demo = args.demo
-    allow_write = not args.read_only and (demo or (args.allow_write and args.legacy_test_profile))
+    allow_write = first_issue or (not args.read_only and
+                                  (demo or (args.allow_write and args.legacy_test_profile)))
     if (args.issue or args.lock) and args.read_only:
         parser.error("--read-only применяется только для диагностики.")
     if (args.issue or args.lock) and not demo and not args.allow_write:
@@ -108,7 +113,8 @@ def main() -> int:
                 return cli(service, args)
             from cardissuer.ui import launch
             production = None if demo else ProductionIssuer(
-                reader, settings, ProductionStore(state_dir() / "production.dpapi"), ledger)
+                reader, settings, ProductionStore(state_dir() / "production.dpapi"), ledger,
+                trial_uid=FIRST_ISSUE_UID if first_issue else None)
             launch(service, log_path, allow_write=allow_write,
                    config_path=None if demo else path.resolve(), production=production)
             return 0

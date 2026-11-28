@@ -1,27 +1,32 @@
-param([switch] $VerifyOnly)
+param([switch] $VerifyOnly, [switch] $FirstIssueTest)
 $ErrorActionPreference = 'Stop'
+if ($VerifyOnly -and $FirstIssueTest) { throw 'Выберите один режим сборки.' }
 Set-Location -LiteralPath $PSScriptRoot
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $release = Join-Path $projectRoot 'Программа'
-if (!$VerifyOnly -and !(Test-Path -LiteralPath $release -PathType Container)) { throw 'Не найдена папка Программа.' }
+if (!$VerifyOnly -and !$FirstIssueTest -and !(Test-Path -LiteralPath $release -PathType Container)) { throw 'Не найдена папка Программа.' }
 $python = Join-Path $PSScriptRoot '.build-venv\Scripts\python.exe'
 if (!(Test-Path -LiteralPath $python -PathType Leaf)) { python -m venv .build-venv }
 & $python -m pip install -r requirements-build.txt
 if ($LASTEXITCODE -ne 0) { throw 'Установка зависимостей не удалась.' }
 & $python -m unittest discover -s tests -q
 if ($LASTEXITCODE -ne 0) { throw 'Тесты не прошли.' }
-$staging = Join-Path $PSScriptRoot 'build\package'
+$staging = Join-Path $PSScriptRoot ($(if ($FirstIssueTest) { 'build\first-issue-5E70303D-ready' } else { 'build\package' }))
 $pyArgs = @('--noconfirm', '--clean', '--onefile', '--windowed', '--name', 'Dtel Выдача ключей',
             '--distpath', $staging, '--icon', 'assets/dtel-brand.ico',
             '--add-data', 'demo.config.json:.', '--add-data', 'assets/dtel-white.png:assets',
             '--add-data', 'assets/dtel-brand.ico:assets')
 if ($VerifyOnly) { $pyArgs += @('--add-data', 'verify-package.flag:.') }
+if ($FirstIssueTest) { $pyArgs += @('--add-data', 'first-issue-5E70303D.flag:.') }
 $pyArgs += 'issuer.py'
 & $python -m PyInstaller @pyArgs
 if ($LASTEXITCODE -ne 0) { throw 'Сборка EXE не удалась.' }
 $staged = Join-Path $staging 'Dtel Выдача ключей.exe'
 if (!(Test-Path -LiteralPath $staged -PathType Leaf)) { throw 'EXE после сборки не найден.' }
-if ($VerifyOnly) {
+if ($VerifyOnly -or $FirstIssueTest) {
+    if ($FirstIssueTest -and !(Test-Path -LiteralPath (Join-Path $staging 'state\production.dpapi') -PathType Leaf)) {
+        throw "Тестовый DPAPI-профиль ещё не подготовлен: $(Join-Path $staging 'state\production.dpapi'). Сначала выполните read-only seed_first_issue.py."
+    }
     $clientSource = Join-Path $PSScriptRoot 'Proxmark3\client'
     $clientTarget = Join-Path $staging 'Proxmark3\client'
     foreach ($needed in @('proxmark3.exe', 'libs', 'resources', 'cmdscripts')) {
@@ -32,10 +37,16 @@ if ($VerifyOnly) {
     New-Item -ItemType Directory -Path $clientTarget -Force | Out-Null
     Copy-Item -Path (Join-Path $clientSource '*') -Destination $clientTarget -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'verify.config.json') -Destination (Join-Path $staging 'config.json') -Force
-    [IO.File]::WriteAllText((Join-Path $staging 'VERIFY_ONLY.txt'),
-        "Проверочный комплект Dtel. Запуск: Dtel Выдача ключей.exe. Только чтение. Состояние: папка state рядом с EXE. Конфигурация: config.json рядом с EXE.`r`n",
+    $readme = if ($FirstIssueTest) { 'FIRST_ISSUE_TEST.txt' } else { 'VERIFY_ONLY.txt' }
+    $description = if ($FirstIssueTest) {
+        "Тестовая выдача ТОЛЬКО одной карты UID 5E70303D. Встроенный тестовый SL1, эталон карты и ключи хранятся в отдельной папке state. После первой операции серия не продолжается. Блок 0 и UID не изменяются. При ошибке выпуск остановится.`r`n"
+    } else {
+        "Проверочный комплект Dtel. Только чтение. Состояние: папка state рядом с EXE.`r`n"
+    }
+    [IO.File]::WriteAllText((Join-Path $staging $readme),
+        "Запуск: Dtel Выдача ключей.exe. Конфигурация: config.json рядом с EXE.`r`n" + $description,
         [Text.UTF8Encoding]::new($false))
-    foreach ($needed in @('config.json', 'VERIFY_ONLY.txt', 'Proxmark3\client\proxmark3.exe', 'Proxmark3\client\libs')) {
+    foreach ($needed in @('config.json', $readme, 'Proxmark3\client\proxmark3.exe', 'Proxmark3\client\libs')) {
         if (!(Test-Path -LiteralPath (Join-Path $staging $needed))) {
             throw "Проверочный комплект неполон: $(Join-Path $staging $needed)"
         }

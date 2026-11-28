@@ -13,7 +13,7 @@ from cardissuer.issuance_report import report_from_issue
 from cardissuer.model import Card, IssuerError, Settings, ZERO
 from cardissuer.production import AlreadyIssued, ProductionIssuer, RecoveryRequired
 from cardissuer.production_store import MAGIC_GEN1A_TEST, ProductionStore
-from cardissuer.reader import MagicIdentity
+from cardissuer.reader import CardIdentity, MagicIdentity
 from tests.test_production import FakeReader
 
 
@@ -186,6 +186,51 @@ class MagicIssuanceTests(unittest.TestCase):
             self.issuer.issue(self.reader.card)
         self.assertEqual(self.store.card_status(self.reader.card.uid), "PARTIAL")
         self.assertEqual(self.ledger.recent()[0][5], "PARTIAL")
+
+    def test_first_issue_trial_is_pinned_to_one_uid_and_original_block0(self):
+        original = self.reader.blocks[0]
+        block0_hash = self.issuer.capture_magic_test_template(self.reader.card)
+        self.store.set_trial_target("5E70303D", block0_hash)
+        trial = ProductionIssuer(self.reader, self.settings, self.store, self.ledger,
+                                 trial_uid="5E70303D")
+        other = Card("6EA1E13D", "0004", "08")
+        with self.assertRaisesRegex(IssuerError, "только карту"):
+            trial.issue(other)
+        self.reader.blocks[0] = original[:-2] + "01"
+        with self.assertRaisesRegex(IssuerError, "блок 0|эталоном"):
+            trial.issue(self.reader.card)
+        self.assertEqual(self.reader.writes, [])
+        self.reader.blocks[0] = original
+        result = trial.issue(self.reader.card)
+        self.assertEqual(result.uid, "5E70303D")
+        self.assertEqual(self.reader.blocks[0], original)
+        self.assertEqual(len(result.sectors), 16)
+        self.assertEqual(self.store.card_status(result.uid), "ISSUED")
+        self.assertEqual(len(self.reader.writes), 16)
+
+    def test_first_issue_trial_does_not_auto_resume_after_write_error(self):
+        block0_hash = self.issuer.capture_magic_test_template(self.reader.card)
+        self.store.set_trial_target("5E70303D", block0_hash)
+        trial = ProductionIssuer(self.reader, self.settings, self.store, self.ledger,
+                                 trial_uid="5E70303D")
+        self.reader.fail_after = 3
+        with self.assertRaises(IssuerError):
+            trial.issue(self.reader.card)
+        self.reader.fail_after = None
+        self.assertEqual(self.store.card_status(self.reader.card.uid), "PARTIAL")
+        with self.assertRaisesRegex(RecoveryRequired, "Автоматическое продолжение"):
+            trial.issue(self.reader.card)
+        self.assertEqual(len(self.reader.writes), 3)
+
+    def test_first_issue_trial_rejects_non_magic_identity_even_with_target_uid(self):
+        block0_hash = self.issuer.capture_magic_test_template(self.reader.card)
+        self.store.set_trial_target("5E70303D", block0_hash)
+        trial = ProductionIssuer(self.reader, self.settings, self.store, self.ledger,
+                                 trial_uid="5E70303D")
+        trial._identity = lambda card: CardIdentity("ordinary Classic", False, False)
+        with self.assertRaisesRegex(IssuerError, "только подтверждённую Magic Gen1a"):
+            trial.issue(self.reader.card)
+        self.assertEqual(self.reader.writes, [])
 
 
 if __name__ == "__main__":

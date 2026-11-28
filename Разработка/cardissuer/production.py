@@ -49,7 +49,7 @@ Progress = Callable[[int, str, str], None]
 class ProductionIssuer:
     def __init__(self, reader: ProxmarkReader, settings: Settings, store: ProductionStore,
                  ledger: IssuanceRepository, progress: Progress | None = None,
-                 stop: Callable[[], bool] | None = None):
+                 stop: Callable[[], bool] | None = None, trial_uid: str | None = None):
         self.reader = reader
         self.settings = settings
         self.store = store
@@ -57,6 +57,7 @@ class ProductionIssuer:
         self.progress = progress or (lambda _sector, _phase, _message: None)
         self.stop = stop or (lambda: False)
         self.magic_adapter = MagicGen1aAdapter()
+        self.trial_uid = trial_uid
 
     def _guard(self, card: Card) -> None:
         if self.stop():
@@ -102,7 +103,7 @@ class ProductionIssuer:
         self._guard(card)
         return image
 
-    def capture_magic_test_template(self, card: Card) -> None:
+    def capture_magic_test_template(self, card: Card) -> str:
         """One read-only template for an owned batch, never per-UID enrollment."""
         self._guard(card)
         if self.store.snapshot().get("magic_test", {}).get("enabled"):
@@ -113,6 +114,7 @@ class ProductionIssuer:
             raise IssuerError("Magic Gen1a не подтверждена двумя ответами Iceman.")
         image = self._magic_image(card, "PREFLIGHT")
         self.store.set_magic_test_template({n: value for n, value in image.items() if n != 0})
+        return self._check_magic_block0(card, image[0])
 
     def _preflight_magic(self, card: Card, state: dict, *, phase: str) -> str:
         config = state.get("magic_test") or {}
@@ -123,7 +125,13 @@ class ProductionIssuer:
         for block in range(1, 64):
             if image[block] != template.get(str(block)):
                 raise IssuerError(f"Magic Gen1a: блок {block} не совпадает с защищённым эталоном; запись запрещена.")
-        return self._check_magic_block0(card, image[0])
+        block0_hash = self._check_magic_block0(card, image[0])
+        if self.trial_uid:
+            trial = state.get("trial") or {}
+            if (card.uid != self.trial_uid or trial.get("uid") != card.uid or
+                    trial.get("block0_hash") != block0_hash):
+                raise IssuerError("Тестовая карта или блок 0 не совпадает с закреплённым эталоном; запись запрещена.")
+        return block0_hash
 
     def _preflight(self, card: Card, identity: CardIdentity, profile: str, state: dict,
                    *, allow_unlisted_clean: bool = False, phase: str = "PREFLIGHT") -> str:
@@ -270,6 +278,12 @@ class ProductionIssuer:
                            "MAGIC_GEN1A", tuple(proofs), block0_data)
 
     def issue(self, card: Card) -> IssueResult:
+        if self.trial_uid:
+            trial = self.store.snapshot().get("trial") or {}
+            if card.uid != self.trial_uid or trial.get("uid") != self.trial_uid:
+                raise IssuerError("Этот проверочный EXE допускает только карту UID 5E70303D.")
+            if self.store.card_status(card.uid) in {"PENDING", "PARTIAL", "QUARANTINED"}:
+                raise RecoveryRequired("Испытание прервано. Автоматическое продолжение записи отключено; нужна проверка карты.")
         missing = self.store.auto_readiness()
         if missing:
             raise IssuerError(" ".join(missing))
@@ -293,6 +307,8 @@ class ProductionIssuer:
                     return self._resume_magic(card, operation, state)
                 raise RecoveryRequired("Карта имеет незавершённый выпуск. Отложите её для администратора.")
             identity = self._identity(card)
+            if self.trial_uid and not isinstance(identity, MagicIdentity):
+                raise IssuerError("Тестовая сборка допускает только подтверждённую Magic Gen1a.")
             self.ledger.identity(operation, identity.fingerprint,
                                  identity.has_backdoor or identity.magic_unknown)
             profile, block0_hash = self.classify(card, identity, state)

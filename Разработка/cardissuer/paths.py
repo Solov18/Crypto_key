@@ -7,6 +7,8 @@ from pathlib import Path
 
 
 VERIFY_MARKER = "verify-package.flag"
+FIRST_ISSUE_MARKER = "first-issue-5E70303D.flag"
+FIRST_ISSUE_UID = "5E70303D"
 
 
 def verification_root() -> Path | None:
@@ -21,8 +23,17 @@ def verification_root() -> Path | None:
     return Path(sys.executable).resolve().parent
 
 
+def first_issue_root() -> Path | None:
+    if not getattr(sys, "frozen", False):
+        return None
+    location = getattr(sys, "_MEIPASS", None)
+    if location is None or not (Path(location) / FIRST_ISSUE_MARKER).is_file():
+        return None
+    return Path(sys.executable).resolve().parent
+
+
 def state_dir() -> Path:
-    root = verification_root()
+    root = verification_root() or first_issue_root()
     if root is not None:
         return root / "state"
     if os.name == "nt":
