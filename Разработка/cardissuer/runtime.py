@@ -11,16 +11,11 @@ from typing import Iterator
 from .demo import DemoReader
 from .model import IssuerError, Settings
 from .reader import ProxmarkReader
+from .paths import state_dir
+from .discovery import DeviceDiscovery
 
 if os.name == "nt":
     import msvcrt
-
-
-def state_dir() -> Path:
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA")
-        return (Path(base) if base else Path.home() / "AppData" / "Local") / "CardIssuer"
-    return Path.home() / ".local" / "state" / "CardIssuer"
 
 
 def setup_log(demo: bool) -> Path:
@@ -44,7 +39,8 @@ def device_session(settings: Settings, *, demo: bool, allow_write: bool) -> Iter
     if demo:
         yield DemoReader(settings)
         return
-    reader = ProxmarkReader(settings, allow_write=allow_write)
+    reader = ProxmarkReader(settings, allow_write=allow_write,
+                            discovery=DeviceDiscovery(state_dir() / "last-device.json"))
     if os.name != "nt":
         yield reader
         return

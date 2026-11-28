@@ -70,6 +70,9 @@ class Settings:
 
     @classmethod
     def load(cls, path: Path) -> Settings:
+        path = Path(path).resolve()
+        if not path.is_file():
+            raise IssuerError(f"Не найден файл конфигурации: {path}")
         def unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
             result: dict[str, object] = {}
             for key, value in pairs:
@@ -83,7 +86,10 @@ class Settings:
             if "secure_file" in raw:
                 from .vault import load as load_vault
                 secure_path = (path.resolve().parent / os.path.expandvars(raw["secure_file"])).resolve()
-                protected = load_vault(secure_path)
+                try:
+                    protected = load_vault(secure_path)
+                except IssuerError as exc:
+                    raise IssuerError(f"Защищённый файл {secure_path}: {exc}") from exc
                 raw["keys"] = protected["keys"]
                 raw["sector1_blocks"] = protected.get("sector1_blocks", {})
             keys = raw["keys"]
@@ -126,8 +132,13 @@ class Settings:
                 }),
                 edit_acl=edit, lock_acl=lock, gpb=hex_field(access.get("gpb", "69"), 2, "GPB"),
             )
+        except json.JSONDecodeError as exc:
+            raise IssuerError(f"Некорректный JSON в {path}, строка {exc.lineno}, столбец {exc.colno}.") from exc
+        except IssuerError as exc:
+            raise IssuerError(f"Конфигурация {path}: {exc}") from exc
         except (KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
-            raise IssuerError("Не удалось прочитать конфигурацию. Проверьте путь и структуру JSON.") from exc
+            field = f" (поле {exc.args[0]})" if isinstance(exc, KeyError) else ""
+            raise IssuerError(f"Некорректная структура конфигурации {path}{field}.") from exc
 
     def target_data(self, block: int) -> str:
         return self.sector1_blocks.get(block, ZERO)

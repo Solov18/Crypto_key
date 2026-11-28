@@ -232,7 +232,7 @@ class ProxmarkReader:
         if os.name != "nt":
             raise ConnectionFailure("Клиент Iceman в этой сборке запускается только под Windows.")
         if not self.settings.executable.is_file():
-            raise ConnectionFailure("Клиент proxmark3.exe не найден. Нажмите «Выбрать Iceman…» или проверьте proxmark.executable.")
+            raise ConnectionFailure(f"Клиент Iceman не найден: {self.settings.executable}")
         candidates = self.discovery.candidates(self.settings.port, manual=self.manual_port)
         if not self.settings.detect_ports and self.manual_port is None:
             candidates = [PortCandidate(self.settings.port)]

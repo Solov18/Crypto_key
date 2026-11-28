@@ -13,6 +13,7 @@ from cardissuer.ledger import IssuanceRepository
 from cardissuer.service import IssuerService
 from cardissuer.production_store import ProductionStore
 from cardissuer.production import ProductionIssuer
+from cardissuer.paths import verification_root
 
 ROOT = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 BUNDLE = Path(getattr(sys, "_MEIPASS", ROOT))
@@ -74,6 +75,10 @@ def cli(service: IssuerService, args: argparse.Namespace) -> int:
 def main() -> int:
     parser = parser_for_app()
     args = parser.parse_args()
+    if verification_root() is not None:
+        if args.allow_write or args.issue or args.lock:
+            parser.error("Проверочная сборка разрешает только чтение и диагностику.")
+        args.read_only = True
     command = args.check or args.issue or args.lock
     demo = args.demo
     allow_write = not args.read_only and (demo or (args.allow_write and args.legacy_test_profile))
@@ -108,7 +113,7 @@ def main() -> int:
                    config_path=None if demo else path.resolve(), production=production)
             return 0
     except (IssuerError, EOFError, KeyboardInterrupt, OSError) as exc:
-        message = str(exc) if isinstance(exc, IssuerError) else "Запуск или операция прерваны."
+        message = str(exc) if isinstance(exc, (IssuerError, OSError)) else "Запуск или операция прерваны."
         logging.getLogger("cardissuer").warning("%s", message)
         if command and sys.stderr is not None:
             print(message, file=sys.stderr)
