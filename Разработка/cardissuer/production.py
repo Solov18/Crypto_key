@@ -7,8 +7,9 @@ from dataclasses import dataclass
 
 from .ledger import IssuanceRepository
 from .model import AuthFailure, Cancelled, Card, ConnectionFailure, FACTORY_ACL, IssuerError, Settings, ZERO
-from .production_store import CLEAN_FINGERPRINTS, CLEAN_MIFARE_1K, LEGACY_FUDAN_BATCH, ProductionStore
-from .reader import CardIdentity, ProxmarkReader, ReadDenied
+from .production_store import CLEAN_FINGERPRINTS, CLEAN_MIFARE_1K, LEGACY_FUDAN_BATCH, MAGIC_GEN1A_TEST, ProductionStore
+from .reader import CardIdentity, MagicIdentity, ProxmarkReader, ReadDenied
+from .rfid_adapters import MagicGen1aAdapter
 
 
 class AlreadyIssued(IssuerError):
@@ -41,12 +42,74 @@ class ProductionIssuer:
         self.ledger = ledger
         self.progress = progress or (lambda _sector, _phase, _message: None)
         self.stop = stop or (lambda: False)
+        self.magic_adapter = MagicGen1aAdapter()
 
     def _guard(self, card: Card) -> None:
         if self.stop():
             raise Cancelled("Операция остановлена.")
         if self.reader.identify() != card:
             raise IssuerError("Карта исчезла или сменилась. Выпуск остановлен.")
+
+    def _identity(self, card: Card) -> CardIdentity:
+        """Keep the established Classic/Fudan path; probe Gen1a only if needed."""
+        try:
+            identity = self.reader.inspect_identity(card)
+        except ConnectionFailure:
+            raise
+        except IssuerError as original:
+            magic = getattr(self.reader, "probe_magic_gen1a", lambda _card: None)(card)
+            if magic is None:
+                raise original
+            return magic
+        if identity.magic_unknown:
+            magic = getattr(self.reader, "probe_magic_gen1a", lambda _card: None)(card)
+            if magic is not None:
+                return magic
+        return identity
+
+    @staticmethod
+    def _check_magic_block0(card: Card, block0: str) -> str:
+        if not block0.startswith(card.uid) or len(card.uid) != 8:
+            raise IssuerError("Magic Gen1a: блок 0 не соответствует UID.")
+        raw = bytes.fromhex(block0)
+        if raw[4] != raw[0] ^ raw[1] ^ raw[2] ^ raw[3]:
+            raise IssuerError("Magic Gen1a: контрольный байт UID в блоке 0 не совпадает.")
+        return hashlib.sha256(raw).hexdigest()
+
+    def _magic_image(self, card: Card, phase: str) -> dict[int, str]:
+        image = {}
+        for sector in range(16):
+            self.progress(sector, phase, f"Magic Gen1a: читаем исходный сектор {sector + 1}/16")
+            self._guard(card)
+            image.update(self.reader.read_magic_sector(card, sector))
+        if set(image) != set(range(64)):
+            raise IssuerError("Magic Gen1a: исходная память прочитана не полностью.")
+        self._check_magic_block0(card, image[0])
+        self._guard(card)
+        return image
+
+    def capture_magic_test_template(self, card: Card) -> None:
+        """One read-only template for an owned batch, never per-UID enrollment."""
+        self._guard(card)
+        if self.store.snapshot().get("magic_test", {}).get("enabled"):
+            raise IssuerError("Эталон тестовой партии Magic Gen1a уже сохранён.")
+        if self.store.card_status(card.uid) is not None:
+            raise IssuerError("Magic Gen1a: карта уже есть в истории выпуска.")
+        if self.reader.probe_magic_gen1a(card) is None:
+            raise IssuerError("Magic Gen1a не подтверждена двумя ответами Iceman.")
+        image = self._magic_image(card, "PREFLIGHT")
+        self.store.set_magic_test_template({n: value for n, value in image.items() if n != 0})
+
+    def _preflight_magic(self, card: Card, state: dict, *, phase: str) -> str:
+        config = state.get("magic_test") or {}
+        template = config.get("template")
+        if not config.get("enabled") or not isinstance(template, dict) or len(template) != 63:
+            raise IssuerError("Для собственной тестовой партии Magic Gen1a один раз сохраните эталон в обслуживании.")
+        image = self._magic_image(card, phase)
+        for block in range(1, 64):
+            if image[block] != template.get(str(block)):
+                raise IssuerError(f"Magic Gen1a: блок {block} не совпадает с защищённым эталоном; запись запрещена.")
+        return self._check_magic_block0(card, image[0])
 
     def _preflight(self, card: Card, identity: CardIdentity, profile: str, state: dict,
                    *, allow_unlisted_clean: bool = False, phase: str = "PREFLIGHT") -> str:
@@ -97,10 +160,12 @@ class ProductionIssuer:
                  state: dict | None = None) -> tuple[str, str]:
         """Read-only choice based on a complete factory image and approved rules."""
         self._guard(card)
-        identity = identity or self.reader.inspect_identity(card)
+        identity = identity or self._identity(card)
         state = state or self.store.snapshot()
         if not card.classic_1k:
             raise IssuerError("Тип карты не подтверждён для выпуска.")
+        if isinstance(identity, MagicIdentity):
+            return MAGIC_GEN1A_TEST, self._preflight_magic(card, state, phase="PREFLIGHT")
         candidates = []
         if (identity.fingerprint == state["legacy"]["fingerprint"] and identity.has_backdoor
                 and any(value != ZERO for value in state["legacy"]["allowed_data"].values())):
@@ -139,6 +204,53 @@ class ProductionIssuer:
         self.store.allow_clean_fingerprint(identity.fingerprint)
         return identity.fingerprint
 
+    def _resume_magic(self, card: Card, operation: str, state: dict) -> IssueResult:
+        """Continue only when every block is baseline or the saved target image."""
+        identity = self._identity(card)
+        if not isinstance(identity, MagicIdentity):
+            raise RecoveryRequired("Незавершённая Magic-карта больше не определяется как Gen1a.")
+        record = state["cards"].get(card.uid)
+        if not record or record.get("profile") != MAGIC_GEN1A_TEST:
+            raise RecoveryRequired("Карта имеет незавершённый выпуск другого профиля.")
+        saved = self.store.card_keys(card.uid)
+        if saved is None or saved[0] not in {"PENDING", "PARTIAL"}:
+            raise RecoveryRequired("Индивидуальные ключи незавершённой карты недоступны.")
+        keys = saved[1]
+        baseline = (state.get("magic_test") or {}).get("template") or {}
+        if len(baseline) != 63:
+            raise RecoveryRequired("Эталон тестовой партии Magic недоступен.")
+        self.ledger.identity(operation, identity.fingerprint, True)
+        self.ledger.profile(operation, MAGIC_GEN1A_TEST)
+        image = self._magic_image(card, "RECOVERY")
+        if self._check_magic_block0(card, image[0]) != record.get("block0_hash"):
+            raise RecoveryRequired("Блок 0 незавершённой карты изменился.")
+        complete = []
+        for block in range(1, 64):
+            sector = block // 4
+            target = keys[sector][0] + "0870FF69" + keys[sector][1] if block % 4 == 3 else ZERO
+            actual = image[block]
+            if actual not in {baseline.get(str(block)), target}:
+                raise RecoveryRequired(f"Блок {block} отличается и от эталона, и от сохранённого результата.")
+            if block % 4 == 3:
+                complete.append(actual == target)
+        for sector, is_complete in enumerate(complete):
+            self.progress(sector, "RECOVERY", f"Magic Gen1a: восстанавливаем сектор {sector + 1}/16")
+            self._guard(card)
+            key_a, key_b = keys[sector]
+            trailer = sector * 4 + 3
+            if not is_complete:
+                if self.reader.read_magic_block(card, trailer) != baseline[str(trailer)]:
+                    raise RecoveryRequired(f"Сектор {sector}: исходный трейлер изменился перед восстановлением.")
+                self.magic_adapter.write_trailer(self.reader, card, sector,
+                                                 key_a + "0870FF69" + key_b)
+            self._verify_sector(card, sector, key_a, key_b)
+            self.ledger.sector(operation, sector, "VERIFIED")
+        if self._check_magic_block0(card, self.reader.read_magic_block(card, 0)) != record["block0_hash"]:
+            raise RecoveryRequired("Блок 0 изменился при восстановлении.")
+        self.store.mark(card.uid, "ISSUED")
+        self.ledger.finish(operation, "ISSUED")
+        return IssueResult(card.uid, MAGIC_GEN1A_TEST, identity.fingerprint, True, "MAGIC_GEN1A")
+
     def issue(self, card: Card) -> IssueResult:
         missing = self.store.auto_readiness()
         if missing:
@@ -157,17 +269,25 @@ class ProductionIssuer:
             if status == "ISSUED":
                 raise AlreadyIssued("Ключ уже зарегистрирован. Снимите карту.")
             if status in {"PENDING", "PARTIAL", "QUARANTINED"}:
+                if status in {"PENDING", "PARTIAL"} and (
+                        state["cards"].get(card.uid) or {}).get("profile") == MAGIC_GEN1A_TEST:
+                    reserved = True
+                    return self._resume_magic(card, operation, state)
                 raise RecoveryRequired("Карта имеет незавершённый выпуск. Отложите её для администратора.")
-            identity = self.reader.inspect_identity(card)
+            identity = self._identity(card)
             self.ledger.identity(operation, identity.fingerprint,
                                  identity.has_backdoor or identity.magic_unknown)
             profile, block0_hash = self.classify(card, identity, state)
             self.ledger.profile(operation, profile)
-            name = "старая партия" if profile == LEGACY_FUDAN_BATCH else "чистая карта"
+            name = ("старая партия" if profile == LEGACY_FUDAN_BATCH else
+                    "тестовая партия Magic Gen1a" if profile == MAGIC_GEN1A_TEST else "чистая карта")
             self.progress(16, "PREFLIGHT", f"Исходное состояние проверено: {name}")
             # A fresh full preflight immediately before reserving secrets and writing.
             self._guard(card)
-            if self._preflight(card, identity, profile, state, phase="RECHECK") != block0_hash:
+            rechecked = (self._preflight_magic(card, state, phase="RECHECK")
+                         if profile == MAGIC_GEN1A_TEST else
+                         self._preflight(card, identity, profile, state, phase="RECHECK"))
+            if rechecked != block0_hash:
                 raise IssuerError("Заводской блок карты изменился перед записью.")
             self.progress(0, "RESERVING", "Готовим индивидуальные ключи для этой карты")
             keys = self.store.reserve(card.uid, profile, identity.fingerprint, block0_hash)
@@ -177,11 +297,14 @@ class ProductionIssuer:
             for sector in range(16):
                 self.progress(sector, "PREPARING", f"Проверяем и очищаем разрешённые данные сектора {sector + 1}/16")
                 self._guard(card)
-                rows = self.reader.read_sector(sector, "A", self.settings.factory_a)
+                rows = (self.reader.read_magic_sector(card, sector) if profile == MAGIC_GEN1A_TEST else
+                        self.reader.read_sector(sector, "A", self.settings.factory_a))
                 self._guard(card)
                 for block in range(sector * 4, sector * 4 + 3):
                     if block == 0 or rows[block] == ZERO:
                         continue
+                    if profile == MAGIC_GEN1A_TEST:
+                        raise IssuerError(f"Magic Gen1a: блок {block} содержит данные; запись запрещена.")
                     writes += 1
                     self.reader.write_block(block, "A", self.settings.factory_a, ZERO)
                     self._guard(card)
@@ -194,7 +317,8 @@ class ProductionIssuer:
             for sector in range(16):
                 self.progress(sector, "CHECKING_DATA", f"Повторно проверяем данные сектора {sector + 1}/16")
                 self._guard(card)
-                rows = self.reader.read_sector(sector, "A", self.settings.factory_a)
+                rows = (self.reader.read_magic_sector(card, sector) if profile == MAGIC_GEN1A_TEST else
+                        self.reader.read_sector(sector, "A", self.settings.factory_a))
                 if any(rows[block] != ZERO for block in range(sector * 4, sector * 4 + 3) if block != 0):
                     raise IssuerError(f"Сектор {sector}: данные перед установкой ACL не подтверждены.")
                 self._guard(card)
@@ -205,7 +329,10 @@ class ProductionIssuer:
                 self._guard(card)
                 trailer = key_a + "0870FF69" + key_b
                 writes += 1
-                self.reader.write_profile_trailer(sector * 4 + 3, "A", self.settings.factory_a, trailer)
+                if profile == MAGIC_GEN1A_TEST:
+                    self.magic_adapter.write_trailer(self.reader, card, sector, trailer)
+                else:
+                    self.reader.write_profile_trailer(sector * 4 + 3, "A", self.settings.factory_a, trailer)
                 self._guard(card)
                 self._verify_sector(card, sector, key_a, key_b)
                 self.ledger.sector(operation, sector, "VERIFIED")
@@ -214,6 +341,9 @@ class ProductionIssuer:
             self.progress(16, "FINALIZING", "Проверяем UID и сохраняем результат в журнал")
             if self.reader.identify() != card:
                 raise IssuerError("Карта не подтверждена после записи всех секторов.")
+            if profile == MAGIC_GEN1A_TEST and self._check_magic_block0(
+                    card, self.reader.read_magic_block(card, 0)) != block0_hash:
+                raise IssuerError("Magic Gen1a: блок 0 изменился во время выпуска.")
             self.store.mark(card.uid, "ISSUED")
             try:
                 self.ledger.finish(operation, "ISSUED")
@@ -222,6 +352,7 @@ class ProductionIssuer:
                 raise IssuerError("Карта выпущена, но запись истории не подтверждена. Передайте её администратору.")
             return IssueResult(card.uid, profile, identity.fingerprint,
                                identity.has_backdoor or identity.magic_unknown,
+                               "MAGIC_GEN1A" if profile == MAGIC_GEN1A_TEST else
                                "BACKDOOR" if identity.has_backdoor else
                                "MAGIC_UNKNOWN" if identity.magic_unknown else "")
         except Exception as exc:

@@ -15,6 +15,7 @@ from .panel_profiles import compatible_profiles
 if TYPE_CHECKING:
     from .diagnostics import DiagnosticEngine, DiagnosticReport
     from .model import Card
+    from .reader import ProxmarkReader
 
 
 AVAILABLE = "Доступно"
@@ -185,14 +186,52 @@ class MagicGen1aAdapter(ClassicAdapter):
         return (observation.classic_sectors == 16 and
                 bool(observation.magic) and "gen 1a" in observation.magic.lower())
 
+    def diagnose(self, engine: DiagnosticEngine, card: Card,
+                 report: DiagnosticReport, probe_output: str | None = None) -> DiagnosticReport:
+        return engine._diagnose_magic(card, report)
+
     def describe(self, observation: MediaObservation, state: dict | None) -> AdapterSelection:
         base = super().describe(observation, state)
-        reason = ("Требуются подтверждённая собственная тестовая карта, полный эталон "
-                  "исходного состояния и отдельный испытательный профиль. Такой профиль пока не активен.")
+        config = (state or {}).get("magic_test") or {}
+        configured = bool(config.get("enabled") and config.get("template"))
+        reason = ("Только при полном совпадении с защищённым эталоном собственной тестовой партии; "
+                  "аппаратная запись ещё не испытана." if configured else
+                  "Один раз сохраните в DPAPI эталон собственной тестовой партии Magic Gen1a.")
         return AdapterSelection(self.adapter_id, self.label, base.geometry,
-                                base.read, base.check_keys, _no(reason),
-                                _no("Аппаратный обход ACL возможен; защита не подтверждена."),
-                                _no("Совместимость с панелью не подтверждена для Gen1a."))
+                                base.read, base.check_keys,
+                                _later(reason) if configured else _no(reason),
+                                _later("ACL проверяется, но backdoor обходит его; защита от клонирования слабая.")
+                                if configured else _no("Аппаратный обход ACL возможен."),
+                                _later("Требуется проверка на реальной панели.") if configured else
+                                _no("Совместимость с панелью для этой партии не подтверждена."))
+
+    def write_trailer(self, reader: ProxmarkReader, card: Card,
+                      sector: int, trailer: str) -> None:
+        """Hardware step only; the issuer must complete policy and reserve first."""
+        if sector not in range(16):
+            raise ValueError("Magic Gen1a sector is out of range")
+        reader.write_magic_block(card, sector * 4 + 3, trailer)
+
+
+class OtherMagicAdapter(ClassicAdapter):
+    adapter_id = "MAGIC_UNSUPPORTED"
+    label = "Magic, неподдерживаемая разновидность"
+
+    def matches(self, observation: MediaObservation) -> bool:
+        return bool(observation.magic) and observation.classic_sectors in (16, 40)
+
+    def describe(self, observation: MediaObservation, state: dict | None) -> AdapterSelection:
+        sectors = observation.classic_sectors
+        reason = "Для этой разновидности Magic нет подтверждённого профиля подготовки."
+        return AdapterSelection(self.adapter_id, self.label,
+                                MediaGeometry("sector", sectors, 64 if sectors == 16 else None),
+                                _yes("Читаются доступные сектора Classic и аппаратные признаки."),
+                                _yes("Проверяются сохранённые и разрешённые известные ключи."),
+                                _no(reason), _no(reason), _no(reason))
+
+    def diagnose(self, engine: DiagnosticEngine, card: Card,
+                 report: DiagnosticReport, probe_output: str | None = None) -> DiagnosticReport:
+        return engine._diagnose_classic(card, report, report.sector_count)
 
 
 class UltralightAdapter(RfidAdapter):
@@ -234,7 +273,7 @@ class UnknownLFAdapter(RfidAdapter):
                                 _no(reason), _no(reason), _no(reason))
 
 
-ADAPTERS = (MagicGen1aAdapter(), FudanAdapter(), Classic4KAdapter(),
+ADAPTERS = (MagicGen1aAdapter(), OtherMagicAdapter(), FudanAdapter(), Classic4KAdapter(),
             ClassicAdapter(), UltralightAdapter(), UnknownLFAdapter(), UnknownHFAdapter())
 
 

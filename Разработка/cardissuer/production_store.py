@@ -5,11 +5,12 @@ import secrets
 import threading
 from pathlib import Path
 
-from .model import IssuerError, hex_field
+from .model import IssuerError, acl_conditions, hex_field
 from .vault import load as decrypt, save as encrypt
 
 LEGACY_FUDAN_BATCH = "LEGACY_FUDAN_BATCH"
 CLEAN_MIFARE_1K = "CLEAN_MIFARE_1K"
+MAGIC_GEN1A_TEST = "MAGIC_GEN1A_TEST"
 PRODUCTION_ACL = "0870FF"
 PRODUCTION_GPB = "69"
 CLEAN_FINGERPRINTS = frozenset({"NXP MIFARE Classic 1K"})
@@ -25,6 +26,7 @@ def _new_state() -> dict:
         "legacy": {"enabled": False, "fingerprint": "Fudan FM11RF08S 0590",
                    "registered": {}, "allowed_data": {}},
         "clean": {"enabled": False, "fingerprints": []},
+        "magic_test": {"enabled": False, "template": None},
         "cards": {},
     }
 
@@ -42,6 +44,7 @@ class ProductionStore:
             if data.get("schema") != 1:
                 raise IssuerError("Версия защищённого профиля не поддерживается.")
             data.pop("admin", None)
+            data.setdefault("magic_test", {"enabled": False, "template": None})
             return data
 
     def _save(self, state: dict) -> None:
@@ -152,6 +155,26 @@ class ProductionStore:
                 state["clean"]["fingerprints"].append(fingerprint)
             self._save(state)
 
+    def set_magic_test_template(self, blocks: dict[int, str]) -> None:
+        """One batch template, never a UID list; encrypted with the SL1 profile."""
+        if set(blocks) != set(range(1, 64)):
+            raise IssuerError("Magic Gen1a: нужен полный эталон блоков 1–63.")
+        template = {}
+        for block, raw in blocks.items():
+            value = hex_field(raw, 32, "Эталон Magic")
+            if block % 4 != 3 and value != "00" * 16:
+                raise IssuerError(f"Magic Gen1a: блок {block} содержит неизвестные данные.")
+            if block % 4 == 3:
+                acl_conditions(value[12:18])
+            template[str(block)] = value
+        with self._lock:
+            state = self.snapshot()
+            if state["magic_test"]["enabled"] or any(
+                    card["status"] in {"PENDING", "PARTIAL"} for card in state["cards"].values()):
+                raise IssuerError("Эталон Magic нельзя менять во время или после начала выпуска.")
+            state["magic_test"] = {"enabled": True, "template": template}
+            self._save(state)
+
     def activate(self, profile: str) -> None:
         if profile not in (LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K):
             raise IssuerError("Неизвестный профиль партии.")
@@ -200,7 +223,8 @@ class ProductionStore:
     def reserve(self, uid: str, profile: str, fingerprint: str, block0_hash: str) -> tuple[tuple[str, str], ...]:
         with self._lock:
             state = self.snapshot()
-            if self.auto_readiness() or profile not in (LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K):
+            if self.auto_readiness() or profile not in (LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K,
+                                                         MAGIC_GEN1A_TEST):
                 raise IssuerError("Профиль выпуска не готов.")
             if uid in state["cards"]:
                 raise IssuerError("Карта уже проходила выпуск.")
@@ -210,6 +234,10 @@ class ProductionStore:
             if profile == CLEAN_MIFARE_1K and fingerprint not in (
                     CLEAN_FINGERPRINTS | set(state["clean"]["fingerprints"])):
                 raise IssuerError("Тип чистой карты не разрешён.")
+            if profile == MAGIC_GEN1A_TEST and (
+                    fingerprint != "Magic Gen1a (Iceman)" or not state["magic_test"]["enabled"]
+                    or not state["magic_test"]["template"]):
+                raise IssuerError("Эталон собственной тестовой партии Magic Gen1a не подтверждён.")
             sl1 = state["sl1"]
             used = {sl1["key"], "FFFFFFFFFFFF", "000000000000"}
             pairs = []

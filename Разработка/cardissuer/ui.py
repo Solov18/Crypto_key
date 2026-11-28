@@ -19,7 +19,7 @@ from .diagnostics import DiagnosticEngine, DiagnosticReport
 from .model import Cancelled, Card, ConnectionFailure, IssuerError, save_client_path
 from .reader import MultipleDevices, ProxmarkReader
 from .production import ProductionIssuer, AlreadyIssued, RecoveryRequired
-from .production_store import LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K
+from .production_store import LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K, MAGIC_GEN1A_TEST
 from .service import EDITABLE, LOCKED, UNREADABLE, UNSAFE, IssuerService, Report
 
 LOG = logging.getLogger("cardissuer")
@@ -39,6 +39,7 @@ SCENARIOS = {
 PROFILE_NAMES = {
     LEGACY_FUDAN_BATCH: "Текущая партия Fudan",
     CLEAN_MIFARE_1K: "Новые чистые карты",
+    MAGIC_GEN1A_TEST: "Собственные тестовые Magic Gen1a",
 }
 
 
@@ -379,14 +380,16 @@ class Window:
         enabled = {
             self.reconnect: not busy and not self.connected,
             self.scan: not busy and self.connected and not self.issuing,
-            self.issue: (not busy and self.connected and not missing and not self.issuing) if self.production
+            self.issue: (not busy and self.connected and self.allow_write and
+                         not missing and not self.issuing) if self.production
                         else (can_issue and report is not None and not report.matches(False)
                               and not report.mixed_lock and not (report.recovery and report.recovery.lock)),
             self.lock: not self.production and can_issue and report is not None and not report.matches(True),
             self.stop: self.active in {"scan", "diagnostic", "issue", "lock", "production_issue"} and not self.cancel.is_set(),
         }
         if self.production:
-            enabled[self.production_start] = not busy and self.connected and not self.issuing and not missing
+            enabled[self.production_start] = (not busy and self.connected and self.allow_write and
+                                              not self.issuing and not missing)
             enabled[self.production_stop] = self.issuing and not self.stop_after_current
             enabled[self.admin_button] = True
             enabled[self.export_diag] = self.diagnostic_report is not None and not busy
@@ -490,6 +493,9 @@ class Window:
                 elif payload.hardware_reason == "MAGIC_UNKNOWN":
                     verification += (" Аппаратная особенность: признаки Magic нельзя исключить. "
                                      "Защита от дополнительного доступа к чипу не подтверждена.")
+                elif payload.hardware_reason == "MAGIC_GEN1A":
+                    verification += (" Magic Gen1a: программные ключи и ACL проверены, но чип допускает "
+                                     "обходной аппаратный доступ и слабее защищён от клонирования.")
                 self.hardware_info.set(verification)
                 self.adapter_info.set("")
                 self.status.set("Все 16 секторов проверены. Снимите карту.")
@@ -508,6 +514,8 @@ class Window:
                                 "Диагностика завершена частично: " + payload.reason)
             elif action == "admin_enroll":
                 self.status.set(f"Тип чистой карты подтверждён: {payload}. Теперь он определяется автоматически.")
+            elif action == "admin_magic":
+                self.status.set("Эталон собственной тестовой партии Magic Gen1a сохранён в DPAPI.")
             elif action in {"scan", "issue", "lock"}:
                 self._show_report(payload)
                 if action == "scan":
@@ -539,6 +547,7 @@ class Window:
             "IDENTIFYING": "Определяем тип карты",
             "PREFLIGHT": "Проверяем исходное состояние",
             "RECHECK": "Повторно проверяем карту перед записью",
+            "RECOVERY": "Проверяем и восстанавливаем незавершённую Magic-карту",
             "RESERVING": "Готовим индивидуальные ключи",
             "PREPARING": "Подготавливаем данные",
             "CHECKING_DATA": "Подтверждаем данные перед защитой",
@@ -954,6 +963,9 @@ class Window:
     def _start_issuance(self, *, single: bool = False) -> None:
         if not self.production or not self.connected or self.active or self.issuing:
             return
+        if not self.allow_write:
+            self.status.set("Режим диагностики: физическая запись отключена.")
+            return
         missing = self.production.store.auto_readiness()
         if missing:
             self.status.set(" ".join(missing))
@@ -1007,7 +1019,7 @@ class Window:
                 self.card_info.set(f"На антенне UID {card.uid}. После снятия дождитесь подсказки «Приложите ключ».")
             self.status.set("Снимите ключ и дождитесь пустого считывателя.")
             return
-        if not self.issuing or not self.production:
+        if not self.issuing or not self.production or not self.allow_write:
             return
         if self.stop_after_current:
             self.issuing = False
@@ -1305,6 +1317,11 @@ class Window:
                                "Старая партия: эталон не настроен"), wraplength=440).pack(anchor="w", pady=(8, 2))
         ttk.Label(frame, text=f"Чистые карты: {len(state['clean']['fingerprints'])} дополнительно разрешённых типов",
                   wraplength=440).pack(anchor="w", pady=(0, 12))
+        magic_config = state.get("magic_test") or {}
+        ttk.Label(frame, text=("Magic Gen1a: эталон собственной тестовой партии сохранён"
+                               if magic_config.get("enabled") else
+                               "Magic Gen1a: эталон собственной тестовой партии не сохранён"),
+                  wraplength=440).pack(anchor="w", pady=(0, 12))
 
         def run(action: str) -> None:
             dialog.destroy()
@@ -1342,6 +1359,23 @@ class Window:
                         return
                     store.quarantine(uid.strip().upper())
                     self.status.set("Незавершённая карта изолирована.")
+                elif action == "magic":
+                    if not self.connected:
+                        raise IssuerError("Сначала подключите Proxmark3.")
+                    if not messagebox.askyesno(
+                            "Эталон тестовой партии Magic Gen1a",
+                            "Приложена собственная тестовая карта? Программа прочитает все 16 секторов "
+                            "и сохранит их исходный эталон в защищённом хранилище Windows. "
+                            "Карты с отличающимся содержимым не будут допущены к выпуску.",
+                            parent=self.root):
+                        return
+                    def capture():
+                        card = self.production.reader.identify()
+                        if card is None:
+                            raise IssuerError("Приложите собственную тестовую Magic Gen1a.")
+                        self.production.capture_magic_test_template(card)
+                        return card.uid
+                    self._start("admin_magic", capture)
             except IssuerError as exc:
                 self.status.set(str(exc))
                 messagebox.showerror("Обслуживание выпуска", str(exc), parent=self.root)
@@ -1352,6 +1386,7 @@ class Window:
             ("Взять эталон старой партии из защищённого профиля", "import"),
             ("Задать эталон блоков 4 и 5…", "manual"),
             ("Подтвердить тип чистой карты со считывателя", "clean"),
+            ("Сохранить эталон собственной тестовой Magic Gen1a", "magic"),
             ("Изолировать незавершённую карту…", "quarantine"),
         ):
             ttk.Button(frame, text=text, command=lambda value=action: run(value)).pack(fill="x", pady=3)

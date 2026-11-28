@@ -36,6 +36,9 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(selection.write.status, UNAVAILABLE)
         self.assertEqual(selection.protect.status, UNAVAILABLE)
         self.assertEqual(selection.panel.status, UNAVAILABLE)
+        _, unsupported = select_adapter(MediaObservation("ISO14443-A", sak="08", magic="Gen 4"))
+        self.assertEqual(unsupported.adapter_id, "MAGIC_UNSUPPORTED")
+        self.assertEqual(unsupported.write.status, UNAVAILABLE)
 
     def test_fudan_requires_batch_reference_not_uid(self):
         observation = MediaObservation("ISO14443-A", uid="12345678", sak="08",
@@ -90,6 +93,39 @@ class AdapterTests(unittest.TestCase):
                     saved = json.loads(path.read_text(encoding="utf-8"))
                     self.assertEqual(saved["adapter"]["id"], expected)
                     self.assertNotIn("112233445566", path.read_text(encoding="utf-8"))
+
+    def test_magic_backdoor_reads_blocks_without_claiming_key_authentication(self):
+        class UnknownMagicKeys(DiagnosticReader):
+            def __init__(self):
+                super().__init__(fingerprint=False, magic="Gen 1a", prng="weak")
+
+            def _command(self, command):
+                if command.startswith("hf mf fchk"):
+                    self.commands.append(command)
+                    return 0, "[!] No keys found\n"
+                return super()._command(command)
+
+            def read_magic_sector(self, card, sector):
+                assert card == self.card
+                return {n: ("C0DE000000060870FF69C0DE00000001" if n % 4 == 3 else
+                            "9671313A" + "00" * 12 if n == 0 else
+                            "00" * 16) for n in range(sector * 4, sector * 4 + 4)}
+
+        reader = UnknownMagicKeys()
+        report = DiagnosticEngine(reader, self.settings).run()
+        self.assertEqual(report.state, "COMPLETED")
+        self.assertEqual(report.adapter.adapter_id, "MAGIC_GEN1A")
+        self.assertEqual(report.read_blocks, 64)
+        self.assertEqual((report.verified_a, report.verified_b), (0, 0))
+        self.assertEqual(report.protected_sectors, 0)
+        self.assertEqual(report.sectors[0].acl, "0870FF")
+        self.assertEqual(report.sectors[0].gpb, "69")
+        self.assertIsNone(report.sectors[0].key_a_value)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "report.json"
+            report.export(path)
+            self.assertNotIn("C0DE00000006", path.read_text(encoding="utf-8"))
+        self.assertFalse(reader.writes)
 
     def test_ultralight_and_lf_dispatch_do_not_use_classic_commands(self):
         class PageReader(DiagnosticReader):

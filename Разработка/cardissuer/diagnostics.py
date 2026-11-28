@@ -543,6 +543,56 @@ class DiagnosticEngine:
                            reason="Карта снята или заменена после чтения секторов")
         return replace(report, state="COMPLETED")
 
+    def _diagnose_magic(self, card: Card, report: DiagnosticReport) -> DiagnosticReport:
+        report = self._diagnose_classic(card, report, 16)
+        if report.state != "COMPLETED" or report.stored_status or not hasattr(
+                self.reader, "read_magic_sector"):
+            return report
+        sectors = list(report.sectors)
+        for number, sector in enumerate(sectors):
+            if self.stop():
+                return replace(report, state="CANCELLED", reason="Остановлено оператором")
+            try:
+                raw = self.reader.read_magic_sector(card, number)
+            except ConnectionFailure as exc:
+                return replace(report, state="PARTIAL", reason=str(exc))
+            except IssuerError as exc:
+                if self.reader.identify() != card:
+                    return replace(report, state="PARTIAL",
+                                   reason="Карта снята или заменена при чтении Magic backdoor")
+                return replace(report, warnings=report.warnings +
+                               ("Magic backdoor недоступен: " + str(exc),))
+            if set(raw) != set(range(number * 4, number * 4 + 4)) or any(
+                    not re.fullmatch(r"[0-9A-F]{32}", value) for value in raw.values()):
+                return replace(report, state="PARTIAL",
+                               reason=f"Magic backdoor: ответ сектора {number} неполный.")
+            if number == 0 and not raw[0].startswith(card.uid):
+                return replace(report, state="PARTIAL",
+                               reason="Magic backdoor: блок 0 не соответствует UID.")
+            trailer = raw[number * 4 + 3]
+            acl, gpb = trailer[12:18], trailer[18:20]
+            try:
+                conditions = acl_conditions(acl)
+            except IssuerError:
+                conditions = None
+            blocks = tuple(
+                block if block.data is not None or block.access.startswith("ACL доступен") else
+                BlockResult(block.number, block.kind,
+                            None if block.kind == "Трейлер" else raw[block.number],
+                            "ACL доступен через Magic backdoor; штатная аутентификация не подтверждена"
+                            if block.kind == "Трейлер" else
+                            "Прочитано через Magic backdoor; штатный доступ не подтверждён",
+                            _ascii(raw[block.number]) if block.kind != "Трейлер" else "")
+                for block in sector.blocks)
+            sectors[number] = replace(
+                sector, blocks=blocks, acl=sector.acl or acl, gpb=sector.gpb or gpb,
+                conditions=sector.conditions or conditions,
+                warning="; ".join(filter(None, (sector.warning,
+                    "Magic backdoor: это чтение не подтверждает Key A/B и защиту от клонирования"))))
+            report = replace(report, sectors=tuple(sectors))
+            self._emit(report, f"Magic backdoor: сектор {number + 1}/16")
+        return report
+
     def run(self) -> DiagnosticReport:
         self._card_record = None
         self._secure_state = None

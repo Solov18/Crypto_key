@@ -167,6 +167,11 @@ class CardIdentity:
     magic_unknown: bool
 
 
+@dataclass(frozen=True)
+class MagicIdentity(CardIdentity):
+    variant: str = "Gen 1a"
+
+
 class ProxmarkReader:
     def __init__(self, settings: Settings, *, allow_write: bool = False,
                  discovery: DeviceDiscovery | None = None):
@@ -297,6 +302,65 @@ class ProxmarkReader:
             bool(re.search(r"^\[\+\]\s+Backdoor key\.{2,}\s*[0-9A-F]{12}\b", output, re.I | re.M)),
             magic_section is None,
         )
+
+    def probe_magic_gen1a(self, card: Card) -> MagicIdentity | None:
+        """Require two independent Iceman observations; never infer from UID/vendor."""
+        if not card.classic_1k or self.identify() != card:
+            return None
+        for command in ("hf 14a info", "hf mf info"):
+            code, output = self._command(command)
+            if code != 0:
+                return None
+            uid = re.search(r"^\[\+\]\s*UID:\s*([0-9A-F ]+)", output, re.I | re.M)
+            if uid is None or "".join(uid.group(1).split()).upper() != card.uid:
+                raise IssuerError("Magic Gen1a: UID в ответе Iceman не совпал с картой.")
+            if not re.search(r"^\[\+\]\s*Magic capabilities\.{2,}\s*Gen\s*1a\b",
+                             output, re.I | re.M):
+                return None
+        if self.identify() != card:
+            raise IssuerError("Карта сменилась при определении Magic Gen1a.")
+        return MagicIdentity("Magic Gen1a (Iceman)", True, False)
+
+    def read_magic_sector(self, card: Card, sector: int) -> dict[int, str]:
+        if not card.classic_1k or sector not in SECTORS or self.identify() != card:
+            raise IssuerError("Magic Gen1a: карта сменилась или сектор недопустим.")
+        code, output = self._command(f"hf mf cgetsc --sec {sector}")
+        rows = [(int(number), "".join(data.split()).upper()) for number, data in ROWS.findall(output)]
+        expected = set(range(sector * 4, sector * 4 + 4))
+        if code != 0 or NEGATIVE.search(output) or len(rows) != 4 or {n for n, _ in rows} != expected:
+            raise IssuerError(f"Magic Gen1a: сектор {sector} не прочитан полностью.")
+        if self.identify() != card:
+            raise IssuerError("Magic Gen1a: карта сменилась после чтения сектора.")
+        return dict(rows)
+
+    def read_magic_block(self, card: Card, block: int) -> str:
+        if not card.classic_1k or block not in range(64) or self.identify() != card:
+            raise IssuerError("Magic Gen1a: карта сменилась или блок недопустим.")
+        code, output = self._command(f"hf mf cgetblk --blk {block}")
+        rows = [(int(number), "".join(data.split()).upper()) for number, data in ROWS.findall(output)]
+        if code != 0 or NEGATIVE.search(output) or len(rows) != 1 or rows[0][0] != block:
+            raise IssuerError(f"Magic Gen1a: блок {block} не прочитан.")
+        if self.identify() != card:
+            raise IssuerError("Magic Gen1a: карта сменилась после чтения блока.")
+        return rows[0][1]
+
+    def write_magic_block(self, card: Card, block: int, data: str) -> None:
+        """Gen1a-only write, with readback; never use wipe, UID or block 0 commands."""
+        if not self.allow_write or not card.classic_1k or block not in range(1, 64):
+            raise IssuerError("Magic Gen1a: запись не разрешена или блок недопустим.")
+        data = hex_field(data, 32, "Данные блока Magic")
+        if block % 4 == 3:
+            if data[12:20] != "0870FF69" or acl_conditions(data[12:18]) != (7, 7, 7, 3):
+                raise IssuerError("Magic Gen1a: трейлер вне профиля SL1.")
+        elif data != "00" * 16:
+            raise IssuerError("Magic Gen1a: допускается только очистка подтверждённых данных.")
+        if self.identify() != card:
+            raise IssuerError("Magic Gen1a: карта сменилась перед записью.")
+        code, output = self._command(f"hf mf csetblk --blk {block} -d {data}")
+        if code != 0 or NEGATIVE.search(output) or ABSENT.search(output):
+            raise IssuerError(f"Magic Gen1a: Iceman не подтвердил запись блока {block}.")
+        if self.read_magic_block(card, block) != data:
+            raise IssuerError(f"Magic Gen1a: чтение не подтвердило запись блока {block}.")
 
     def read_block(self, block: int, kind: KeyType, key: str) -> str:
         if block not in range(64) or kind not in ("A", "B"):
