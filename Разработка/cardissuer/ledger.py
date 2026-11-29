@@ -100,6 +100,18 @@ class IssuanceRepository:
         except sqlite3.Error:
             raise IssuerError("Журнал выдачи недоступен. Запись остановлена.") from None
 
+    def profile_version(self, operation: str, version: str) -> None:
+        if not version or len(version) > 100:
+            raise IssuerError("Некорректная версия профиля карты.")
+        try:
+            with self._transaction() as db:
+                cursor = db.execute("UPDATE operations SET profile_version=? WHERE id=? AND result='IN_PROGRESS'",
+                                    (version, operation))
+                if cursor.rowcount != 1:
+                    raise IssuerError("Операция в журнале не найдена.")
+        except sqlite3.Error:
+            raise IssuerError("Журнал выдачи недоступен. Запись остановлена.") from None
+
     def finish(self, operation: str, result: str, reason: str = "") -> None:
         if result not in {"ISSUED", "REJECTED", "PARTIAL", "FAILED", "REVOKED"}:
             raise IssuerError("Некорректный итоговый статус.")

@@ -26,7 +26,7 @@ def _new_state() -> dict:
         "legacy": {"enabled": False, "fingerprint": "Fudan FM11RF08S 0590",
                    "registered": {}, "allowed_data": {}},
         "clean": {"enabled": False, "fingerprints": []},
-        "magic_test": {"enabled": False, "template": None},
+        "magic_test": {"enabled": False, "template": None, "sl1": None},
         "trial": None,
         "cards": {},
     }
@@ -46,6 +46,7 @@ class ProductionStore:
                 raise IssuerError("Версия защищённого профиля не поддерживается.")
             data.pop("admin", None)
             data.setdefault("magic_test", {"enabled": False, "template": None})
+            data["magic_test"].setdefault("sl1", None)
             data.setdefault("trial", None)
             return data
 
@@ -84,12 +85,17 @@ class ProductionStore:
             missing.append("Есть незавершённые карты; требуется разбор.")
         return selected, missing
 
-    def auto_readiness(self) -> list[str]:
+    def auto_readiness(self, profile: str | None = None) -> list[str]:
         """Conditions for starting an automatic run, independent of old UI profiles."""
         state = self.snapshot()
-        sl1 = state["sl1"]
+        magic = profile == MAGIC_GEN1A_TEST
+        if magic and (not state["magic_test"]["enabled"] or
+                      len(state["magic_test"]["template"] or {}) != 63):
+            return ["Не сохранён полный эталон собственной партии Magic Gen1a."]
+        sl1 = state["magic_test"]["sl1"] if magic else state["sl1"]
         if sl1 is None:
-            return ["Один раз настройте ключ панели SL1."]
+            return ["Не настроен отдельный тестовый SL1 для Magic Gen1a." if magic else
+                    "Один раз настройте ключ панели SL1."]
         try:
             key = hex_field(sl1.get("key"), 12, "Ключ SL1")
         except IssuerError:
@@ -98,7 +104,41 @@ class ProductionStore:
                 sl1.get("kind") not in ("A", "B") or not sl1.get("version") or
                 sl1.get("acl") != PRODUCTION_ACL or sl1.get("gpb") != PRODUCTION_GPB):
             return ["Настройка SL1 неполная или содержит запрещённый ключ."]
+        if magic:
+            if state["sl1"] and key == state["sl1"]["key"]:
+                return ["Тестовый SL1 совпадает с производственным; выпуск Magic запрещён."]
         return []
+
+    def configure_magic_test_sl1(self, kind: str, key: str, version: str) -> None:
+        if kind not in ("A", "B") or not version.strip():
+            raise IssuerError("Для тестовой Magic укажите тип A/B и версию SL1.")
+        key = hex_field(key, 12, "Тестовый SL1")
+        if key in {"000000000000", "FFFFFFFFFFFF"} | INSECURE_SL1_KEYS:
+            raise IssuerError("Для Magic нужен отдельный случайный тестовый SL1.")
+        with self._lock:
+            state = self.snapshot()
+            if state["sl1"] and key == state["sl1"]["key"]:
+                raise IssuerError("Тестовый SL1 не должен совпадать с производственным.")
+            if not state["magic_test"]["enabled"] or state["magic_test"]["sl1"] is not None:
+                raise IssuerError("Эталон Magic не готов или тестовый SL1 уже сохранён.")
+            state["magic_test"]["sl1"] = {"kind": kind, "key": key, "version": version.strip(),
+                                            "acl": PRODUCTION_ACL, "gpb": PRODUCTION_GPB}
+            self._save(state)
+
+    def sl1_for(self, profile: str) -> dict:
+        missing = self.auto_readiness(profile)
+        if missing:
+            raise IssuerError(" ".join(missing))
+        state = self.snapshot()
+        return state["magic_test"]["sl1"] if profile == MAGIC_GEN1A_TEST else state["sl1"]
+
+    def pending_trial_uid(self) -> str | None:
+        state = self.snapshot()
+        trial = state.get("trial") or {}
+        uid = trial.get("uid")
+        if uid and (state["cards"].get(uid) or {}).get("status") not in {"ISSUED", "QUARANTINED"}:
+            return uid
+        return None
 
     def configure_sl1(self, kind: str, key: str, version: str,
                       *, forbidden: tuple[str, ...] = ()) -> None:
@@ -115,6 +155,9 @@ class ProductionStore:
             raise IssuerError("Этот ключ запрещён политикой выпуска. Нужен другой действующий ключ панели из 12 HEX-символов.")
         with self._lock:
             state = self.snapshot()
+            magic_sl1 = state["magic_test"].get("sl1")
+            if magic_sl1 and key == magic_sl1["key"]:
+                raise IssuerError("Производственный SL1 не должен совпадать с тестовым ключом Magic.")
             if any(v["status"] in ("PENDING", "PARTIAL") for v in state["cards"].values()):
                 raise IssuerError("Сначала разберите незавершённые операции.")
             state["sl1"] = {"kind": kind, "key": key, "version": version.strip(),
@@ -174,18 +217,19 @@ class ProductionStore:
             if state["magic_test"]["enabled"] or any(
                     card["status"] in {"PENDING", "PARTIAL"} for card in state["cards"].values()):
                 raise IssuerError("Эталон Magic нельзя менять во время или после начала выпуска.")
-            state["magic_test"] = {"enabled": True, "template": template}
+            state["magic_test"] = {"enabled": True, "template": template, "sl1": None}
             self._save(state)
 
     def set_trial_target(self, uid: str, block0_hash: str) -> None:
         """Pin one test card after its full read-only template was stored."""
-        if uid != "5E70303D" or len(block0_hash) != 64 or any(
+        if len(uid) != 8 or any(ch not in "0123456789ABCDEF" for ch in uid) or len(block0_hash) != 64 or any(
                 ch not in "0123456789abcdef" for ch in block0_hash.lower()):
             raise IssuerError("Неверный UID или хеш блока 0 тестовой карты.")
         with self._lock:
             state = self.snapshot()
             if (state["trial"] is not None or not state["magic_test"]["enabled"] or
-                    state["cards"]):
+                    uid in state["cards"] or any(v["status"] in {"PENDING", "PARTIAL"}
+                                                  for v in state["cards"].values())):
                 raise IssuerError("Тестовая карта уже закреплена или профиль не готов.")
             state["trial"] = {"uid": uid, "block0_hash": block0_hash}
             self._save(state)
@@ -238,7 +282,7 @@ class ProductionStore:
     def reserve(self, uid: str, profile: str, fingerprint: str, block0_hash: str) -> tuple[tuple[str, str], ...]:
         with self._lock:
             state = self.snapshot()
-            if self.auto_readiness() or profile not in (LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K,
+            if self.auto_readiness(profile) or profile not in (LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K,
                                                          MAGIC_GEN1A_TEST):
                 raise IssuerError("Профиль выпуска не готов.")
             if uid in state["cards"]:
@@ -253,7 +297,7 @@ class ProductionStore:
                     fingerprint != "Magic Gen1a (Iceman)" or not state["magic_test"]["enabled"]
                     or not state["magic_test"]["template"]):
                 raise IssuerError("Эталон собственной тестовой партии Magic Gen1a не подтверждён.")
-            sl1 = state["sl1"]
+            sl1 = state["magic_test"]["sl1"] if profile == MAGIC_GEN1A_TEST else state["sl1"]
             used = {sl1["key"], "FFFFFFFFFFFF", "000000000000"}
             pairs = []
             for sector in range(16):

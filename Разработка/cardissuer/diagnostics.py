@@ -94,6 +94,12 @@ class DiagnosticReport:
         return sum(sector.protected for sector in self.sectors)
 
     @property
+    def hardware_acl_sectors(self) -> int:
+        return sum(sector.acl == "0870FF" and sector.gpb == "69" and
+                   any(block.number == sector.trailer and "MAGIC_BACKDOOR" in block.method
+                       for block in sector.blocks) for sector in self.sectors)
+
+    @property
     def read_blocks(self) -> int:
         return (sum(block.data is not None or
                     (block.kind == "Трейлер" and block.access.startswith("ACL доступен"))

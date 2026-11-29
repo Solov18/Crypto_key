@@ -54,6 +54,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(report.coverage_complete)
         self.assertEqual((report.normal_read_blocks, report.hardware_read_blocks,
                           report.read_blocks), (0, 64, 64))
+        self.assertEqual((report.hardware_acl_sectors, report.protected_sectors), (16, 0))
         self.assertEqual((report.backdoor, report.backdoor_status), (True, "AVAILABLE"))
         self.assertEqual(report.backdoor_method, "hf mf cgetsc --sec 0..15")
         self.assertEqual(report.sectors[13].acl, "0870FF")
@@ -84,6 +85,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(report.backdoor_status, "REPORTED_NOT_TESTED")
         self.assertIsNone(report.backdoor)
         self.assertEqual(report.hardware_read_blocks, 0)
+        self.assertEqual(report.hardware_acl_sectors, 0)
         self.assertEqual(report.normal_read_blocks, 64)
 
     def test_card_change_is_not_reported_as_ambiguous_magic(self):
@@ -98,6 +100,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(report.backdoor_status, "AMBIGUOUS")
         self.assertIsNone(report.backdoor)
         self.assertEqual(report.hardware_read_blocks, 32)
+        self.assertEqual(report.hardware_acl_sectors, 8)
         self.assertEqual(report.normal_read_blocks, 0)
 
 

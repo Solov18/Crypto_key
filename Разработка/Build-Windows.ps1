@@ -1,10 +1,10 @@
-param([switch] $VerifyOnly, [switch] $FirstIssueTest)
+param([switch] $VerifyOnly, [switch] $FirstIssueTest, [switch] $StageOnly)
 $ErrorActionPreference = 'Stop'
-if ($VerifyOnly -and $FirstIssueTest) { throw 'Выберите один режим сборки.' }
+if (@($VerifyOnly, $FirstIssueTest, $StageOnly).Where({ $_ }).Count -gt 1) { throw 'Выберите один режим сборки.' }
 Set-Location -LiteralPath $PSScriptRoot
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $release = Join-Path $projectRoot 'Программа'
-if (!$VerifyOnly -and !$FirstIssueTest -and !(Test-Path -LiteralPath $release -PathType Container)) { throw 'Не найдена папка Программа.' }
+if (!$VerifyOnly -and !$FirstIssueTest -and !$StageOnly -and !(Test-Path -LiteralPath $release -PathType Container)) { throw 'Не найдена папка Программа.' }
 $python = Join-Path $PSScriptRoot '.build-venv\Scripts\python.exe'
 if (!(Test-Path -LiteralPath $python -PathType Leaf)) { python -m venv .build-venv }
 & $python -m pip install -r requirements-build.txt
@@ -23,7 +23,7 @@ $pyArgs += 'issuer.py'
 if ($LASTEXITCODE -ne 0) { throw 'Сборка EXE не удалась.' }
 $staged = Join-Path $staging 'Dtel Выдача ключей.exe'
 if (!(Test-Path -LiteralPath $staged -PathType Leaf)) { throw 'EXE после сборки не найден.' }
-if ($VerifyOnly -or $FirstIssueTest) {
+if ($VerifyOnly -or $FirstIssueTest -or $StageOnly) {
     if ($FirstIssueTest -and !(Test-Path -LiteralPath (Join-Path $staging 'state\production.dpapi') -PathType Leaf)) {
         throw "Тестовый DPAPI-профиль ещё не подготовлен: $(Join-Path $staging 'state\production.dpapi'). Сначала выполните read-only seed_first_issue.py."
     }
@@ -36,9 +36,13 @@ if ($VerifyOnly -or $FirstIssueTest) {
     }
     New-Item -ItemType Directory -Path $clientTarget -Force | Out-Null
     Copy-Item -Path (Join-Path $clientSource '*') -Destination $clientTarget -Recurse -Force
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'verify.config.json') -Destination (Join-Path $staging 'config.json') -Force
-    $readme = if ($FirstIssueTest) { 'FIRST_ISSUE_TEST.txt' } else { 'VERIFY_ONLY.txt' }
-    $description = if ($FirstIssueTest) {
+    $configSource = if ($StageOnly) { Join-Path $release 'config.json' } else { Join-Path $PSScriptRoot 'verify.config.json' }
+    if (!(Test-Path -LiteralPath $configSource -PathType Leaf)) { throw "Конфигурация не найдена: $configSource" }
+    Copy-Item -LiteralPath $configSource -Destination (Join-Path $staging 'config.json') -Force
+    $readme = if ($StageOnly) { 'STAGING.txt' } elseif ($FirstIssueTest) { 'FIRST_ISSUE_TEST.txt' } else { 'VERIFY_ONLY.txt' }
+    $description = if ($StageOnly) {
+        "Промежуточный комплект основного EXE для проверки перед обновлением. Данные приложения берутся из LOCALAPPDATA; для проверки задайте отдельный каталог LOCALAPPDATA с копией состояния.`r`n"
+    } elseif ($FirstIssueTest) {
         "Тестовая выдача ТОЛЬКО одной карты UID 5E70303D. Встроенный тестовый SL1, эталон карты и ключи хранятся в отдельной папке state. После первой операции серия не продолжается. Блок 0 и UID не изменяются. При ошибке выпуск остановится.`r`n"
     } else {
         "Проверочный комплект Dtel. Только чтение. Состояние: папка state рядом с EXE.`r`n"

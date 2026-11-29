@@ -38,6 +38,13 @@ def parser_for_app() -> argparse.ArgumentParser:
     return parser
 
 
+def write_enabled(args: argparse.Namespace, *, first_issue: bool = False) -> bool:
+    command = args.check or args.issue or args.lock
+    return first_issue or (not args.read_only and
+                           (args.demo or not command or
+                            (args.allow_write and args.legacy_test_profile)))
+
+
 def cli(service: IssuerService, args: argparse.Namespace) -> int:
     if sys.stdout is None or sys.stdin is None:
         raise IssuerError("Для CLI запустите issuer.py из терминала для ввода подтверждения.")
@@ -85,8 +92,7 @@ def main() -> int:
         args.read_only = True
     command = args.check or args.issue or args.lock
     demo = args.demo
-    allow_write = first_issue or (not args.read_only and
-                                  (demo or (args.allow_write and args.legacy_test_profile)))
+    allow_write = write_enabled(args, first_issue=first_issue)
     if (args.issue or args.lock) and args.read_only:
         parser.error("--read-only применяется только для диагностики.")
     if (args.issue or args.lock) and not demo and not args.allow_write:
@@ -112,9 +118,10 @@ def main() -> int:
             if command:
                 return cli(service, args)
             from cardissuer.ui import launch
+            store = None if demo else ProductionStore(state_dir() / "production.dpapi")
             production = None if demo else ProductionIssuer(
-                reader, settings, ProductionStore(state_dir() / "production.dpapi"), ledger,
-                trial_uid=FIRST_ISSUE_UID if first_issue else None)
+                reader, settings, store, ledger,
+                trial_uid=FIRST_ISSUE_UID if first_issue else store.pending_trial_uid())
             launch(service, log_path, allow_write=allow_write,
                    config_path=None if demo else path.resolve(), production=production)
             return 0

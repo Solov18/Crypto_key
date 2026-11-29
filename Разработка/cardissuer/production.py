@@ -284,14 +284,15 @@ class ProductionIssuer:
                 raise IssuerError("Этот проверочный EXE допускает только карту UID 5E70303D.")
             if self.store.card_status(card.uid) in {"PENDING", "PARTIAL", "QUARANTINED"}:
                 raise RecoveryRequired("Испытание прервано. Автоматическое продолжение записи отключено; нужна проверка карты.")
-        missing = self.store.auto_readiness()
+        missing = self.store.auto_readiness(MAGIC_GEN1A_TEST if self.trial_uid else None)
         if missing:
             raise IssuerError(" ".join(missing))
         state = self.store.snapshot()
         if self.reader.port is None or not self.reader.allow_write:
             raise IssuerError("Proxmark3 не подключён в разрешённом режиме записи.")
+        initial_sl1 = (state["magic_test"]["sl1"] if self.trial_uid else state["sl1"])
         operation = self.ledger.start(card.uid, operator="local", profile="AUTO",
-                                      version=state["sl1"]["version"], port=self.reader.port)
+                                      version=initial_sl1["version"], port=self.reader.port)
         writes = 0
         reserved = False
         try:
@@ -312,7 +313,12 @@ class ProductionIssuer:
             self.ledger.identity(operation, identity.fingerprint,
                                  identity.has_backdoor or identity.magic_unknown)
             profile, block0_hash = self.classify(card, identity, state)
+            profile_missing = self.store.auto_readiness(profile)
+            if profile_missing:
+                raise IssuerError(" ".join(profile_missing))
             self.ledger.profile(operation, profile)
+            if profile == MAGIC_GEN1A_TEST and not self.trial_uid:
+                self.ledger.profile_version(operation, state["magic_test"]["sl1"]["version"])
             name = ("старая партия" if profile == LEGACY_FUDAN_BATCH else
                     "тестовая партия Magic Gen1a" if profile == MAGIC_GEN1A_TEST else "чистая карта")
             self.progress(16, "PREFLIGHT", f"Исходное состояние проверено: {name}")

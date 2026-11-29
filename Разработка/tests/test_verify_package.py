@@ -11,12 +11,21 @@ from unittest.mock import patch
 from cardissuer.model import IssuerError, Settings
 from cardissuer.paths import FIRST_ISSUE_MARKER, VERIFY_MARKER, first_issue_root, state_dir, verification_root
 from cardissuer.reader import ProxmarkReader
+from issuer import parser_for_app, write_enabled
 
 
 SOURCE = Path(__file__).resolve().parents[1]
 
 
 class VerifyPackageTests(unittest.TestCase):
+    def test_main_gui_write_mode_and_read_only_override(self):
+        parser = parser_for_app()
+        self.assertTrue(write_enabled(parser.parse_args([])))
+        self.assertFalse(write_enabled(parser.parse_args(["--read-only"])))
+        self.assertFalse(write_enabled(parser.parse_args(["--check"])))
+        self.assertTrue(write_enabled(parser.parse_args([
+            "--issue", "--allow-write", "--legacy-test-profile"])))
+
     def test_template_has_only_placeholders_and_relative_client(self):
         source = json.loads((SOURCE / "verify.config.json").read_text(encoding="utf-8"))
         self.assertNotIn("secure_file", source)

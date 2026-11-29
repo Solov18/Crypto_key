@@ -14,6 +14,7 @@ from cardissuer.model import Card, IssuerError, Settings, ZERO
 from cardissuer.production import AlreadyIssued, ProductionIssuer, RecoveryRequired
 from cardissuer.production_store import MAGIC_GEN1A_TEST, ProductionStore
 from cardissuer.reader import CardIdentity, MagicIdentity
+from tools.merge_magic_trial import merge
 from tests.test_production import FakeReader
 
 
@@ -76,6 +77,11 @@ class MagicIssuanceTests(unittest.TestCase):
         self.issuer = ProductionIssuer(self.reader, self.settings, self.store, self.ledger)
         self.store.configure_sl1("A", "C0DE00000009", "test-1")
 
+    def _capture(self, card):
+        block0_hash = self.issuer.capture_magic_test_template(card)
+        self.store.configure_magic_test_sl1("A", "C0DE00000005", "magic-test-1")
+        return block0_hash
+
     def test_missing_template_rejects_before_reserving_or_writing(self):
         with self.assertRaisesRegex(IssuerError, "эталон"):
             self.issuer.issue(self.reader.card)
@@ -83,7 +89,7 @@ class MagicIssuanceTests(unittest.TestCase):
         self.assertIsNone(self.store.card_status(self.reader.card.uid))
 
     def test_capture_once_then_issue_and_verify_all_32_keys(self):
-        self.issuer.capture_magic_test_template(self.reader.card)
+        self._capture(self.reader.card)
         restarted = ProductionStore(self.store_path)
         self.assertEqual(len(restarted.snapshot()["magic_test"]["template"]), 63)
         issuer = ProductionIssuer(self.reader, self.settings, restarted, self.ledger)
@@ -95,7 +101,8 @@ class MagicIssuanceTests(unittest.TestCase):
         self.assertEqual(sum(len(sector.blocks) for sector in issued_report.sectors), 64)
         self.assertEqual((issued_report.verified_a, issued_report.verified_b,
                           issued_report.protected_sectors), (16, 16, 16))
-        self.assertEqual(issued_report.sectors[13].key_a_value, "C0DE00000009")
+        self.assertEqual(issued_report.sectors[13].key_a_value, "C0DE00000005")
+        self.assertEqual(restarted.snapshot()["sl1"]["key"], "C0DE00000009")
         self.assertEqual(issued_report.sectors[13].gpb, "69")
         self.assertEqual(sum(len(proof.denied_data_blocks) for proof in result.sectors), 47)
         self.assertIn("клонирование", " ".join(issued_report.warnings))
@@ -120,7 +127,7 @@ class MagicIssuanceTests(unittest.TestCase):
         self.assertEqual(diagnostic.adapter.adapter_id, "MAGIC_GEN1A")
         self.assertEqual((diagnostic.verified_a, diagnostic.verified_b), (16, 16))
         self.assertEqual(diagnostic.protected_sectors, 16)
-        self.assertEqual(diagnostic.sectors[13].key_a_value, "C0DE00000009")
+        self.assertEqual(diagnostic.sectors[13].key_a_value, "C0DE00000005")
         self.assertEqual(diagnostic.sectors[13].acl, "0870FF")
         self.reader.allow_write = True
         with self.assertRaises(AlreadyIssued):
@@ -129,12 +136,12 @@ class MagicIssuanceTests(unittest.TestCase):
     def test_unknown_content_cannot_be_captured_or_erased(self):
         self.reader.blocks[4] = "11" * 16
         with self.assertRaisesRegex(IssuerError, "неизвестные данные"):
-            self.issuer.capture_magic_test_template(self.reader.card)
+            self._capture(self.reader.card)
         self.assertEqual(self.reader.writes, [])
         self.assertFalse(self.store.snapshot()["magic_test"]["enabled"])
 
     def test_changed_card_after_template_is_rejected_before_write(self):
-        self.issuer.capture_magic_test_template(self.reader.card)
+        self._capture(self.reader.card)
         self.reader.blocks[8] = "11" * 16
         with self.assertRaisesRegex(IssuerError, "не совпадает"):
             self.issuer.issue(self.reader.card)
@@ -142,7 +149,7 @@ class MagicIssuanceTests(unittest.TestCase):
         self.assertIsNone(self.store.card_status(self.reader.card.uid))
 
     def test_matching_test_card_with_another_uid_needs_no_registration(self):
-        self.issuer.capture_magic_test_template(self.reader.card)
+        self._capture(self.reader.card)
         self.reader.card = Card("6EA1E13D", "0004", "08")
         self.reader.blocks[0] = "6EA1E13D13" + "00" * 11
         result = self.issuer.issue(self.reader.card)
@@ -152,7 +159,7 @@ class MagicIssuanceTests(unittest.TestCase):
         self.assertEqual(len(self.reader.writes), 16)
 
     def test_interruption_resumes_only_after_complete_image_check(self):
-        self.issuer.capture_magic_test_template(self.reader.card)
+        self._capture(self.reader.card)
         self.reader.fail_after = 3
         with self.assertRaises(IssuerError):
             self.issuer.issue(self.reader.card)
@@ -168,7 +175,7 @@ class MagicIssuanceTests(unittest.TestCase):
         self.assertEqual(report_from_issue(result).protected_sectors, 16)
 
     def test_recovery_rejects_any_third_state_before_further_writes(self):
-        self.issuer.capture_magic_test_template(self.reader.card)
+        self._capture(self.reader.card)
         self.reader.fail_after = 3
         with self.assertRaises(IssuerError):
             self.issuer.issue(self.reader.card)
@@ -180,7 +187,7 @@ class MagicIssuanceTests(unittest.TestCase):
         self.assertEqual(self.store.card_status(self.reader.card.uid), "PARTIAL")
 
     def test_readable_data_after_trailer_prevents_ready_result(self):
-        self.issuer.capture_magic_test_template(self.reader.card)
+        self._capture(self.reader.card)
         self.reader.leak_block = 5
         with self.assertRaisesRegex(IssuerError, "чтение данных не закрыто"):
             self.issuer.issue(self.reader.card)
@@ -189,7 +196,7 @@ class MagicIssuanceTests(unittest.TestCase):
 
     def test_first_issue_trial_is_pinned_to_one_uid_and_original_block0(self):
         original = self.reader.blocks[0]
-        block0_hash = self.issuer.capture_magic_test_template(self.reader.card)
+        block0_hash = self._capture(self.reader.card)
         self.store.set_trial_target("5E70303D", block0_hash)
         trial = ProductionIssuer(self.reader, self.settings, self.store, self.ledger,
                                  trial_uid="5E70303D")
@@ -209,7 +216,7 @@ class MagicIssuanceTests(unittest.TestCase):
         self.assertEqual(len(self.reader.writes), 16)
 
     def test_first_issue_trial_does_not_auto_resume_after_write_error(self):
-        block0_hash = self.issuer.capture_magic_test_template(self.reader.card)
+        block0_hash = self._capture(self.reader.card)
         self.store.set_trial_target("5E70303D", block0_hash)
         trial = ProductionIssuer(self.reader, self.settings, self.store, self.ledger,
                                  trial_uid="5E70303D")
@@ -223,7 +230,7 @@ class MagicIssuanceTests(unittest.TestCase):
         self.assertEqual(len(self.reader.writes), 3)
 
     def test_first_issue_trial_rejects_non_magic_identity_even_with_target_uid(self):
-        block0_hash = self.issuer.capture_magic_test_template(self.reader.card)
+        block0_hash = self._capture(self.reader.card)
         self.store.set_trial_target("5E70303D", block0_hash)
         trial = ProductionIssuer(self.reader, self.settings, self.store, self.ledger,
                                  trial_uid="5E70303D")
@@ -231,6 +238,36 @@ class MagicIssuanceTests(unittest.TestCase):
         with self.assertRaisesRegex(IssuerError, "только подтверждённую Magic Gen1a"):
             trial.issue(self.reader.card)
         self.assertEqual(self.reader.writes, [])
+
+    def test_magic_requires_separate_sl1_and_accepts_matching_new_uid(self):
+        self.issuer.capture_magic_test_template(self.reader.card)
+        with self.assertRaisesRegex(IssuerError, "отдельный тестовый SL1"):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(self.reader.writes, [])
+        self.store.configure_magic_test_sl1("A", "C0DE00000005", "magic-test-1")
+        self.reader.card = Card("6EA1E13D", "0004", "08")
+        self.reader.blocks[0] = "6EA1E13D13" + "00" * 11
+        result = self.issuer.issue(self.reader.card)
+        self.assertEqual(result.uid, "6EA1E13D")
+        self.assertEqual(self.store.card_status(result.uid), "ISSUED")
+
+    def test_merging_trial_keeps_existing_production_keys_and_secret(self):
+        source_path = Path(self.folder.name) / "source.dpapi"
+        source = ProductionStore(source_path)
+        template = {block: ("C0DE000000060870FF69C0DE00000001" if block % 4 == 3
+                            else ZERO) for block in range(1, 64)}
+        source.set_magic_test_template(template)
+        source.configure_sl1("A", "C0DE00000005", "magic-test-1")
+        source.set_trial_target("5E70303D", "a" * 64)
+        original = self.store.snapshot()
+        original["cards"]["AABBCCDD"] = {"status": "ISSUED", "keys": [["1" * 12, "2" * 12]] * 16}
+        self.store._save(original)
+        merge(source_path, self.store_path)
+        merged = self.store.snapshot()
+        self.assertEqual(merged["sl1"], original["sl1"])
+        self.assertEqual(merged["cards"], original["cards"])
+        self.assertEqual(merged["magic_test"]["sl1"]["key"], "C0DE00000005")
+        self.assertEqual(self.store.pending_trial_uid(), "5E70303D")
 
 
 if __name__ == "__main__":

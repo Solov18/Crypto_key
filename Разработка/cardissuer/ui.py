@@ -21,6 +21,7 @@ from .model import Cancelled, Card, ConnectionFailure, IssuerError, save_client_
 from .reader import MultipleDevices, ProxmarkReader
 from .production import ProductionIssuer, AlreadyIssued, RecoveryRequired
 from .production_store import LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K, MAGIC_GEN1A_TEST
+from .paths import first_issue_root
 from .service import EDITABLE, LOCKED, UNREADABLE, UNSAFE, IssuerService, Report
 
 LOG = logging.getLogger("cardissuer")
@@ -374,7 +375,8 @@ class Window:
         missing = []
         if self.production:
             try:
-                missing = self.production.store.auto_readiness()
+                missing = self.production.store.auto_readiness(
+                    MAGIC_GEN1A_TEST if self.production.trial_uid and first_issue_root() is None else None)
                 if missing:
                     self.profile_status.set(" ".join(missing))
                 else:
@@ -387,12 +389,12 @@ class Window:
                         trial = state.get("trial") or {}
                         if trial.get("uid") != self.production.trial_uid:
                             missing.append("Эталон собственной тестовой карты не подготовлен.")
-                        elif state["cards"]:
+                        elif self.production.trial_uid in state["cards"]:
                             missing.append("Испытание уже начато; повторная выдача заблокирована.")
                         self.profile_status.set(
                             "Тест одной карты UID " + self.production.trial_uid + ". " +
                             (" ".join(missing) if missing else
-                             "Тестовый SL1 сохранён в отдельном DPAPI. После нажатия начнётся проверка исходного состояния."))
+                             "Тестовый SL1 сохранён отдельно от производственного. После нажатия начнётся проверка исходного состояния."))
             except IssuerError as exc:
                 missing = [str(exc)]
                 self.profile_status.set(str(exc))
@@ -414,7 +416,7 @@ class Window:
                                               not self.issuing and not missing)
             enabled[self.production_stop] = (self.issuing and not self.stop_after_current and
                                              not self.production.trial_uid)
-            enabled[self.admin_button] = not bool(self.production.trial_uid)
+            enabled[self.admin_button] = first_issue_root() is None
             enabled[self.export_diag] = self.diagnostic_report is not None and not busy
             if self.connected and self.reconnect.winfo_manager():
                 self.reconnect.pack_forget()
@@ -674,7 +676,8 @@ class Window:
             self.diagnostic_summary.set(
                 f"Key A подтверждено: {report.verified_a}/{len(report.sectors)}    "
                 f"Key B подтверждено: {report.verified_b}/{len(report.sectors)}    "
-                f"Секторов с защитой 0870FF: {report.protected_sectors}/{len(report.sectors)}    "
+                f"ACL 0870FF / GPB 69 аппаратно: {report.hardware_acl_sectors}/{len(report.sectors)}    "
+                f"Защита подтверждена ключами: {report.protected_sectors}/{len(report.sectors)}    "
                 f"Несоответствия выданной карты: {', '.join(mismatches) if mismatches else 'нет'}")
         else:
             self.diagnostic_summary.set("")
@@ -1044,7 +1047,8 @@ class Window:
         if not self.allow_write:
             self.status.set("Режим диагностики: физическая запись отключена.")
             return
-        missing = self.production.store.auto_readiness()
+        missing = self.production.store.auto_readiness(
+            MAGIC_GEN1A_TEST if self.production.trial_uid and first_issue_root() is None else None)
         if missing:
             self.status.set(" ".join(missing))
             return
