@@ -1071,12 +1071,16 @@ class Window:
             self.await_removal = True
             state = IssuanceState.WARNING if card_status is None else IssuanceState.ERROR
             self._set_issuance_state(state, uid=uid, detail=str(exc))
-            if card_status in {"PENDING", "PARTIAL"}:
+            if card_status in {"PENDING", "PARTIAL"} or isinstance(exc, RecoveryRequired):
+                # A terminal failure stops the batch. Keeping await_removal set
+                # would run presence polls forever, disabling/re-enabling the
+                # controls on every Iceman call and making clicks appear lost.
                 self.issuing = False
-                self.status.set(str(exc) + " Выдача остановлена; передайте карту администратору.")
-            elif isinstance(exc, RecoveryRequired):
-                self.issuing = False
-                self.status.set(str(exc) + " Выдача остановлена; передайте карту администратору.")
+                self.await_removal = False
+                self.empty_polls = 0
+                self.stop_after_current = False
+                self.status.set(str(exc) + " Выдача остановлена. Уберите карту; "
+                                "после проверки можно начать новую попытку.")
         elif action == "verify_issued" and not isinstance(exc, ConnectionFailure):
             self.await_removal = True
             self._set_issuance_state(IssuanceState.ERROR, uid=uid, detail=str(exc))

@@ -14,7 +14,7 @@ from unittest.mock import patch
 from cardissuer.ledger import IssuanceRepository
 from cardissuer.diagnostics import DiagnosticEngine
 from cardissuer.model import ConnectionFailure, IssuerError, Settings
-from cardissuer.production import IssuedCheck, ProductionIssuer
+from cardissuer.production import IssuedCheck, ProductionIssuer, RecoveryRequired
 from cardissuer.production_store import LEGACY_FUDAN_BATCH, ProductionStore
 from cardissuer.service import IssuerService
 from cardissuer.ui import Window
@@ -328,6 +328,24 @@ def main():
         window._production_presence(None)
         window._production_presence(None)
         assert not window.issuing
+        window.seen = reader.card
+        window.issuing = True
+        window.await_removal = True
+        with patch.object(store, "card_status", return_value="PARTIAL"):
+            window._error("production_issue", RecoveryRequired(
+                "Карта имеет незавершённый выпуск."))
+        root.update()
+        assert window.issuance_state == IssuanceState.ERROR
+        assert not window.issuing and not window.await_removal
+        assert window.production_start.instate(["!disabled"])
+        assert window.scan.instate(["!disabled"])
+        assert window.admin_button.instate(["!disabled"])
+        with patch.object(window, "_start") as start:
+            window._poll()
+            start.assert_not_called()
+        window.production_start.invoke()
+        assert window.issuing and window.await_removal
+        window._stop_issuance_now()
         window._error("presence", ConnectionFailure("COM3: связь прервана."))
         assert not window.connected and not window.await_removal
         assert window.issuance_state == IssuanceState.NO_DEVICE
