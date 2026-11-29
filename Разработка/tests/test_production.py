@@ -171,6 +171,57 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(len(self.reader.writes), 16)
         self.assertEqual(calls, ["image"] * 3)
 
+    def test_fudan_bulk_recheck_accepts_two_confirmed_clears(self):
+        self.reader.blocks[4] = "AA" * 16
+        self.reader.blocks[5] = "BB" * 16
+        self.store.set_legacy_data({4: "AA" * 16, 5: "BB" * 16})
+        captures = []
+
+        def image(card, key_a, progress=None):
+            captures.append(dict(self.reader.blocks))
+            if progress:
+                for sector in range(16):
+                    progress(sector)
+            return captures[-1]
+
+        self.reader.read_profile_image = image
+        result = self.issuer.issue(self.reader.card)
+        self.assertEqual(result.profile, LEGACY_FUDAN_BATCH)
+        self.assertEqual(len(captures), 3)
+        self.assertEqual([captures[0][4], captures[0][5]], ["AA" * 16, "BB" * 16])
+        self.assertEqual([captures[2][4], captures[2][5]], [ZERO, ZERO])
+        self.assertEqual(self.reader.writes[:2], [4, 5])
+        self.assertEqual(len(result.sectors), 16)
+
+    def test_fudan_bulk_recheck_rejects_unplanned_change_after_clears(self):
+        self.reader.blocks[4] = "AA" * 16
+        self.reader.blocks[5] = "BB" * 16
+        self.store.set_legacy_data({4: "AA" * 16, 5: "BB" * 16})
+        scans = 0
+
+        def image(card, key_a, progress=None):
+            nonlocal scans
+            scans += 1
+            if scans == 3:
+                self.reader.blocks[8] = "CC" * 16
+            return dict(self.reader.blocks)
+
+        self.reader.read_profile_image = image
+        with self.assertRaisesRegex(IssuerError, r"LEGACY_FUDAN_BATCH.*блоки: 8") as raised:
+            self.issuer.issue(self.reader.card)
+        self.assertNotIn("CC" * 16, str(raised.exception))
+        self.assertEqual(self.reader.writes, [4, 5])
+        self.assertEqual(self.store.card_status(self.reader.card.uid), "PARTIAL")
+
+    def test_image_difference_never_discloses_trailer_keys(self):
+        original = {0: "AA" * 16, 7: "BB" * 16}
+        changed = {0: "CC" * 16, 7: "DD" * 16}
+        reason = self.issuer._image_difference(original, changed)
+        self.assertIn("0 (", reason)
+        self.assertIn("7 (трейлер отличается)", reason)
+        self.assertNotIn("BB" * 16, reason)
+        self.assertNotIn("DD" * 16, reason)
+
     def test_single_write_per_sector_batch_preserves_fudan_proof(self):
         self.reader.blocks[4] = "AA" * 16
         self.store.set_legacy_data({4: "AA" * 16})

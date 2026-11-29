@@ -80,6 +80,27 @@ class ProductionIssuer:
         if self.reader.identify() != card:
             raise IssuerError("Карта исчезла или сменилась. Выпуск остановлен.")
 
+    @staticmethod
+    def _image_difference(expected: dict[int, str], observed: dict[int, str]) -> str | None:
+        """Describe changed blocks without putting trailer keys or data in logs/UI."""
+        differences = []
+        for block in sorted(set(expected) | set(observed)):
+            before, after = expected.get(block), observed.get(block)
+            if before == after:
+                continue
+            if before is None or after is None:
+                state = "блок отсутствует в снимке"
+            elif block % 4 == 3:
+                state = "трейлер отличается"
+            elif before == ZERO:
+                state = "ожидался пустой блок; обнаружены другие данные"
+            elif after == ZERO:
+                state = "ожидались исходные данные; блок пуст"
+            else:
+                state = "данные отличаются от ожидаемых"
+            differences.append(f"{block} ({state})")
+        return ", ".join(differences) if differences else None
+
     def _identity(self, card: Card) -> CardIdentity:
         """Keep the established Classic/Fudan path; probe Gen1a only if needed."""
         try:
@@ -485,6 +506,9 @@ class ProductionIssuer:
             bulk_magic = getattr(self.reader, "read_magic_image", None)
             preparation_image = (bulk_magic(card) if profile == MAGIC_GEN1A_TEST and callable(bulk_magic)
                                  else self._last_factory_image if profile != MAGIC_GEN1A_TEST else None)
+            # Keep the captured source immutable. Only a successfully read-back
+            # clear may change the expected image used for the final gate.
+            expected_after_clear = dict(preparation_image) if preparation_image is not None else None
             if profile == MAGIC_GEN1A_TEST and preparation_image is not None:
                 template = state["magic_test"]["template"]
                 if (self._check_magic_block0(card, preparation_image[0]) != block0_hash or
@@ -512,6 +536,8 @@ class ProductionIssuer:
                         writes += 1
                         self._mark(f"data_clear_{block:02d}")
                         fast_clear(card, block, rows[block], self.settings.factory_a)
+                        if expected_after_clear is not None:
+                            expected_after_clear[block] = ZERO
                         self._mark("prepare_data")
                         continue
                     # The full preflight proved the batch. Re-read only a block
@@ -527,6 +553,8 @@ class ProductionIssuer:
                     self._guard(card)
                     if self.reader.read_block(block, "A", self.settings.factory_a) != ZERO:
                         raise IssuerError(f"Блок {block}: очистка не подтверждена.")
+                    if expected_after_clear is not None:
+                        expected_after_clear[block] = ZERO
                     self._guard(card)
                     self._mark("prepare_data")
             self.progress(16, "PREPARING", "Данные всех 16 секторов подготовлены")
@@ -543,8 +571,11 @@ class ProductionIssuer:
                                                    sector + 1, "CHECKING_DATA",
                                                    f"Повторно прочитан сектор {sector + 1}/16"))
                              if profile != MAGIC_GEN1A_TEST and callable(bulk_profile) else None)
-            if preparation_image is not None and checked_image is not None and checked_image != preparation_image:
-                raise IssuerError("Magic Gen1a: память изменилась перед записью трейлеров.")
+            if expected_after_clear is not None and checked_image is not None:
+                difference = self._image_difference(expected_after_clear, checked_image)
+                if difference:
+                    raise IssuerError(f"{profile}: память изменилась перед записью трейлеров; "
+                                      f"несовпадающие блоки: {difference}.")
             for sector in range(16):
                 self.progress(sector, "CHECKING_DATA", f"Повторно проверяем данные сектора {sector + 1}/16")
                 if checked_image is None:
