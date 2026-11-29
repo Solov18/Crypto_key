@@ -475,7 +475,7 @@ class Window:
                                               not self.issuing and not missing)
             enabled[self.production_stop] = (self.issuing and self.active == "production_issue" and
                                              not self.stop_after_current and not self.production.trial_uid)
-            enabled[self.production_stop_now] = (self.issuing and not busy and
+            enabled[self.production_stop_now] = (self.issuing and self.active != "production_issue" and
                                                  not self.stop_after_current)
             enabled[self.admin_button] = first_issue_root() is None
             enabled[self.export_diag] = self.diagnostic_report is not None and not busy
@@ -496,7 +496,9 @@ class Window:
                     self.production_stop.pack(side="left", padx=7)
             elif self.production_stop.winfo_manager():
                 self.production_stop.pack_forget()
-            if self.issuing and not busy and not self.stop_after_current:
+            # Presence polling is frequent. Keep this control mounted while it runs,
+            # otherwise the button flashes and a click can be lost between polls.
+            if self.issuing and self.active != "production_issue" and not self.stop_after_current:
                 if not self.production_stop_now.winfo_manager():
                     self.production_stop_now.pack(side="left", padx=7)
             elif self.production_stop_now.winfo_manager():
@@ -566,7 +568,9 @@ class Window:
                                 "Нажмите «Начать выдачу»." if self.production else
                                 "Выполните диагностику карты.")
             elif action == "presence":
-                if self.issuing or self.await_removal:
+                if self.production and self.stop_after_current and not self.issuing:
+                    pass  # A pending read must not undo an explicit operator stop.
+                elif self.issuing or self.await_removal:
                     self._production_presence(payload)
                 else:
                     self._present(payload)
@@ -623,6 +627,9 @@ class Window:
                 self.operation_progress.set("Запись завершена: 16/16 секторов проверены.")
                 self.progress.configure(value=16, maximum=16)
             elif action == "verify_issued":
+                if self.stop_after_current and not self.issuing:
+                    self._buttons()
+                    continue
                 self._show_diagnostic(payload.report)
                 self._show_diagnostic_details()
                 self.await_removal = True

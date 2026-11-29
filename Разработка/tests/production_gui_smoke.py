@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import time
 import tkinter as tk
 import ctypes
@@ -308,7 +309,22 @@ def main():
         assert window.successes == 1 and window.rejected == 1
         assert reader.writes == writes_before_repeat
         assert len(ledger.recent()) == operations_before_repeat
+        window._production_presence(None)
+        window._production_presence(None)
+        assert window.issuance_state == IssuanceState.WAITING
+        read_gate = threading.Event()
+        window._start("presence", lambda: (read_gate.wait(2), None)[1])
+        root.update()
+        assert window.production_stop_now.winfo_ismapped()
+        assert window.production_stop_now.instate(["!disabled"])
         window.production_stop_now.invoke()
+        assert window.issuance_state == IssuanceState.STOPPED
+        read_gate.set()
+        finish_deadline = time.monotonic() + 3
+        while window.active is not None and time.monotonic() < finish_deadline:
+            root.update()
+            time.sleep(0.02)
+        assert window.issuance_state == IssuanceState.STOPPED
         window._production_presence(None)
         window._production_presence(None)
         assert not window.issuing
