@@ -369,6 +369,101 @@ class ProductionIssuer:
         return IssueResult(card.uid, MAGIC_GEN1A_TEST, identity.fingerprint, True,
                            "MAGIC_GEN1A", tuple(proofs), block0_data)
 
+    def _resume_legacy_before_trailers(self, card: Card, operation: str, state: dict) -> IssueResult:
+        """Resume a Fudan clear only if all 16 factory trailers remain intact.
+
+        A card with even one changed/unknown trailer is deliberately left for
+        manual recovery. This path never generates another set of keys.
+        """
+        record = state["cards"].get(card.uid) or {}
+        identity = self._identity(card)
+        if (record.get("profile") != LEGACY_FUDAN_BATCH or
+                identity.fingerprint != record.get("fingerprint") or
+                identity.fingerprint != state["legacy"]["fingerprint"] or
+                not identity.has_backdoor):
+            raise RecoveryRequired("Тип незавершённой карты не совпадает с сохранённой партией Fudan.")
+        if self.store.auto_readiness(LEGACY_FUDAN_BATCH):
+            raise RecoveryRequired("Профиль партии Fudan больше не готов к восстановлению.")
+        saved = self.store.card_keys(card.uid)
+        if saved is None or saved[0] not in {"PENDING", "PARTIAL"}:
+            raise RecoveryRequired("Сохранённые индивидуальные ключи недоступны.")
+        keys = saved[1]
+        sl1 = state["sl1"]
+        if (record.get("version") != sl1["version"] or
+                keys[13][0 if sl1["kind"] == "A" else 1] != sl1["key"]):
+            raise RecoveryRequired("Настройка SL1 изменилась после прерванной выдачи.")
+        self.ledger.identity(operation, identity.fingerprint, True)
+        self.ledger.profile(operation, LEGACY_FUDAN_BATCH)
+        self.ledger.profile_version(operation, record["version"])
+        self._mark("recovery_factory_image")
+        self._guard(card)
+        image = self.reader.read_profile_image(card, self.settings.factory_a)
+        if set(image) != set(range(64)):
+            raise RecoveryRequired("Исходная память карты прочитана не полностью.")
+        if (not image[0].startswith(card.uid) or
+                hashlib.sha256(bytes.fromhex(image[0])).hexdigest() != record.get("block0_hash")):
+            raise RecoveryRequired("UID или блок 0 не совпадает с сохранённой картой.")
+        allowed = state["legacy"]["allowed_data"]
+        expected = dict(image)
+        for block in range(1, 64):
+            actual = image[block]
+            if block % 4 == 3:
+                if (actual[12:20] != FACTORY_ACL + "69" or
+                        actual[20:32] != self.settings.factory_b):
+                    raise RecoveryRequired(f"Сектор {block // 4}: трейлер не в заводском состоянии; "
+                                           "автоматическое продолжение запрещено.")
+            elif actual not in {ZERO, allowed.get(str(block))}:
+                raise RecoveryRequired(f"Блок {block}: содержимое не совпадает с эталоном партии "
+                                       "или подтверждённой очисткой.")
+            elif actual != ZERO:
+                expected[block] = ZERO
+        # The factory image proves that no trailer was changed, even if an
+        # earlier process crashed between a write and its SQLite checkpoint.
+        for block in range(1, 64):
+            if block % 4 == 3 or image[block] == ZERO:
+                continue
+            if self.stop():
+                raise Cancelled("Операция остановлена до очистки блока.")
+            self.progress(block // 4, "RECOVERY", f"Очищаем известные данные блока {block}")
+            self._mark(f"recovery_clear_{block:02d}")
+            self.reader.clear_known_profile_block(card, block, image[block], self.settings.factory_a)
+        self._mark("recovery_recheck_data")
+        checked = self.reader.read_profile_image(card, self.settings.factory_a)
+        difference = self._image_difference(expected, checked)
+        if difference:
+            raise RecoveryRequired(f"Память изменилась при восстановлении; "
+                                   f"несовпадающие блоки: {difference}.")
+        if any(checked[block] != ZERO for block in range(1, 64) if block % 4 != 3):
+            raise RecoveryRequired("Данные карты перед записью ключей не пусты.")
+        proofs: list[IssueSectorProof] = []
+        for sector, (key_a, key_b) in enumerate(keys):
+            if self.stop():
+                raise Cancelled("Операция остановлена до записи сектора.")
+            self.progress(sector, "RECOVERY", f"Записываем и проверяем сектор {sector + 1}/16")
+            self._guard(card)
+            one_sector = getattr(self.reader, "write_and_verify_profile_sector", None)
+            if callable(one_sector):
+                self._mark(f"recovery_write_and_proof_{sector:02d}")
+                batched = one_sector(card, sector, (key_a, key_b),
+                                     (self.settings.factory_a, self.settings.factory_b))
+                proof = self._verify_sector(card, sector, key_a, key_b, batched=batched)
+            else:
+                self.reader.write_profile_trailer(
+                    sector * 4 + 3, "A", self.settings.factory_a,
+                    key_a + "0870FF69" + key_b)
+                self._guard(card)
+                proof = self._verify_sector(card, sector, key_a, key_b)
+            proofs.append(proof)
+            self.ledger.sector(operation, sector, "VERIFIED")
+            self.progress(sector + 1, "SECTOR_VERIFIED",
+                          f"Сектор {sector + 1}/16: Key A/B и ACL проверены")
+        if self.reader.identify() != card:
+            raise RecoveryRequired("UID изменился после восстановления.")
+        self.store.mark(card.uid, "ISSUED")
+        self.ledger.finish(operation, "ISSUED")
+        return IssueResult(card.uid, LEGACY_FUDAN_BATCH, identity.fingerprint, True,
+                           "BACKDOOR", tuple(proofs), image[0])
+
     def verify_issued(self, card: Card) -> IssuedCheck:
         """Read-only check of a registered card against DPAPI and SQLite evidence."""
         from .diagnostics import DiagnosticEngine
@@ -465,6 +560,10 @@ class ProductionIssuer:
                         state["cards"].get(card.uid) or {}).get("profile") == MAGIC_GEN1A_TEST:
                     reserved = True
                     return self._resume_magic(card, operation, state)
+                if status in {"PENDING", "PARTIAL"} and (
+                        state["cards"].get(card.uid) or {}).get("profile") == LEGACY_FUDAN_BATCH:
+                    reserved = True
+                    return self._resume_legacy_before_trailers(card, operation, state)
                 raise RecoveryRequired("Карта имеет незавершённый выпуск. Отложите её для администратора.")
             identity = self._identity(card)
             if self.trial_uid and not isinstance(identity, MagicIdentity):

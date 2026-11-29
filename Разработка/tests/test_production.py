@@ -145,6 +145,81 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(status, "PARTIAL")
         self.assertEqual(len(pairs), 16)
 
+    def test_partial_fudan_after_two_clears_resumes_with_saved_keys(self):
+        self.reader.blocks[4] = "AA" * 16
+        self.reader.blocks[5] = "BB" * 16
+        self.store.set_legacy_data({4: "AA" * 16, 5: "BB" * 16})
+        self.reader.read_profile_image = lambda card, key, progress=None: dict(self.reader.blocks)
+
+        def clear(card, block, expected, key):
+            self.assertEqual(self.reader.blocks[block], expected)
+            self.reader.write_block(block, "A", key, ZERO)
+            self.assertEqual(self.reader.read_block(block, "A", key), ZERO)
+
+        self.reader.clear_known_profile_block = clear
+        self.reader.fail_after = 2  # Both clears succeed; first trailer is not written.
+        with self.assertRaises(IssuerError):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(self.reader.writes, [4, 5])
+        self.assertEqual(self.store.card_status(self.reader.card.uid), "PARTIAL")
+        original_keys = self.store.card_keys(self.reader.card.uid)[1]
+        self.reader.fail_after = None
+        result = self.issuer.issue(self.reader.card)
+        self.assertEqual(result.profile, LEGACY_FUDAN_BATCH)
+        self.assertEqual(self.reader.writes, [4, 5, *range(3, 64, 4)])
+        self.assertEqual(self.store.card_keys(self.reader.card.uid)[1], original_keys)
+        self.assertEqual(self.store.card_status(self.reader.card.uid), "ISSUED")
+        self.assertEqual(len(result.sectors), 16)
+
+    def test_partial_fudan_with_unexpected_data_refuses_recovery(self):
+        self.reader.blocks[4] = "AA" * 16
+        self.reader.blocks[5] = "BB" * 16
+        self.store.set_legacy_data({4: "AA" * 16, 5: "BB" * 16})
+        self.reader.read_profile_image = lambda card, key, progress=None: dict(self.reader.blocks)
+        self.reader.fail_after = 2
+        with self.assertRaises(IssuerError):
+            self.issuer.issue(self.reader.card)
+        self.reader.fail_after = None
+        self.reader.blocks[8] = "CC" * 16
+        with self.assertRaisesRegex(IssuerError, "Блок 8"):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(self.reader.writes, [4, 5])
+        self.assertEqual(self.store.card_status(self.reader.card.uid), "PARTIAL")
+
+    def test_partial_fudan_completes_remaining_approved_clear(self):
+        self.reader.blocks[4] = "AA" * 16
+        self.reader.blocks[5] = "BB" * 16
+        self.store.set_legacy_data({4: "AA" * 16, 5: "BB" * 16})
+        self.reader.read_profile_image = lambda card, key, progress=None: dict(self.reader.blocks)
+
+        def clear(card, block, expected, key):
+            self.assertEqual(self.reader.blocks[block], expected)
+            self.reader.write_block(block, "A", key, ZERO)
+            self.assertEqual(self.reader.read_block(block, "A", key), ZERO)
+
+        self.reader.clear_known_profile_block = clear
+        self.reader.fail_after = 1
+        with self.assertRaises(IssuerError):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(self.reader.writes, [4])
+        self.reader.fail_after = None
+        result = self.issuer.issue(self.reader.card)
+        self.assertEqual(self.reader.writes, [4, 5, *range(3, 64, 4)])
+        self.assertEqual(len(result.sectors), 16)
+
+    def test_partial_fudan_with_changed_trailer_refuses_recovery(self):
+        self.reader.blocks[4] = "AA" * 16
+        self.store.set_legacy_data({4: "AA" * 16})
+        self.reader.read_profile_image = lambda card, key, progress=None: dict(self.reader.blocks)
+        self.reader.fail_after = 1
+        with self.assertRaises(IssuerError):
+            self.issuer.issue(self.reader.card)
+        self.reader.fail_after = None
+        self.reader.blocks[7] = self.settings.factory_a + "0870FF69" + self.settings.factory_b
+        with self.assertRaisesRegex(IssuerError, "Сектор 1: трейлер"):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(self.reader.writes, [4])
+
     def test_clean_card_requires_approved_fingerprint_and_empty_blocks(self):
         self.reader.fudan = False
         self.assertEqual(self.issuer.issue(self.reader.card).profile, CLEAN_MIFARE_1K)
