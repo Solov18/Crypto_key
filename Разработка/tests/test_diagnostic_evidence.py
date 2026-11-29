@@ -6,7 +6,7 @@ from pathlib import Path
 
 from cardissuer.diagnostics import DiagnosticEngine
 from cardissuer.model import AuthFailure, ConnectionFailure, Settings
-from cardissuer.reader import BackdoorAmbiguous, BackdoorUnavailable
+from cardissuer.reader import BackdoorAmbiguous, BackdoorUnavailable, ReadDenied
 from tests.test_diagnostics import DiagnosticReader
 
 
@@ -45,18 +45,29 @@ class AuthenticatedMagicReader(UnknownMagicReader):
         expected = "C0DE00000006" if kind == "A" else "C0DE00000001"
         if key != expected:
             raise AuthFailure("Неверный ключ")
-        return "0000000000000870FF69C0DE00000001"
+        return ("0000000000000870FF69C0DE00000001" if block % 4 == 3 else
+                "00" * 16)
+
+
+class DeniedMagicReader(AuthenticatedMagicReader):
+    def read_block(self, block, kind, key):
+        if block % 4 != 3 and block != 0:
+            self.commands.append(f"hf mf rdbl --blk {block} -{kind.lower()}")
+            raise ReadDenied("ACL")
+        return super().read_block(block, kind, key)
 
 
 class TemplateStore:
-    def __init__(self, mismatch=False):
+    def __init__(self, mismatch=False, production_key=False):
         self.template = {str(n): ("C0DE000000060870FF69C0DE00000001" if n % 4 == 3
                                    else "00" * 16) for n in range(1, 64)}
         if mismatch:
             self.template["4"] = "11" * 16
+        self.production_key = production_key
 
     def snapshot(self):
-        return {"magic_test": {"enabled": True, "template": self.template}}
+        return {"magic_test": {"enabled": True, "template": self.template},
+                "sl1": {"kind": "A", "key": "C0DE00000006"} if self.production_key else None}
 
     def card_keys(self, _uid):
         return None
@@ -100,8 +111,26 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(report.sectors[13].key_b_value, "C0DE00000001")
         self.assertEqual(report.sectors[13].key_a_origin, "MAGIC_BACKDOOR_AUTHENTICATED")
         self.assertEqual(report.initial_state, "Эталон партии подтверждён")
-        self.assertEqual(report.normal_read_blocks, 16)
+        self.assertEqual(report.normal_read_blocks, 63)  # Block 0 is checked via UID/BCC, never re-read here.
+        self.assertEqual(report.data_access_checked_sectors, 16)
+        self.assertEqual(report.protected_sectors, 0)
         self.assertFalse(any(" cset" in command or " wr" in command for command in reader.commands))
+
+    def test_magic_protection_requires_physical_data_read_denial(self):
+        report = DiagnosticEngine(DeniedMagicReader(), self.settings, TemplateStore()).run()
+        self.assertEqual(report.state, "COMPLETED")
+        self.assertEqual((report.verified_a, report.verified_b), (16, 16))
+        self.assertEqual(report.data_access_checked_sectors, 16)
+        self.assertEqual(report.protected_sectors, 16)
+        self.assertEqual(report.normal_read_blocks, 16)
+        self.assertEqual(report.hardware_read_blocks, 64)
+        self.assertTrue(report.sectors[13].blocks[0].access.startswith("Чтение запрещено ACL"))
+
+    def test_magic_warns_when_existing_panel_key_is_on_backdoor_card(self):
+        report = DiagnosticEngine(DeniedMagicReader(), self.settings,
+                                  TemplateStore(production_key=True)).run()
+        self.assertTrue(any("производственный SL1" in warning for warning in report.warnings))
+        self.assertFalse(any("C0DE00000006" in warning for warning in report.warnings))
 
     def test_matching_uid_does_not_override_different_content(self):
         report = DiagnosticEngine(AuthenticatedMagicReader(), self.settings,

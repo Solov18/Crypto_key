@@ -97,6 +97,13 @@ class DiagnosticReport:
         return sum(sector.protected for sector in self.sectors)
 
     @property
+    def data_access_checked_sectors(self) -> int:
+        """Sectors where ordinary reads of every user block were attempted."""
+        return sum(all(block.access.startswith(("Чтение запрещено ACL", "Чтение доступно"))
+                       for block in sector.blocks[:-1] if block.number != 0)
+                   for sector in self.sectors)
+
+    @property
     def hardware_acl_sectors(self) -> int:
         return sum(sector.acl == "0870FF" and sector.gpb == "69" and
                    any(block.number == sector.trailer and "MAGIC_BACKDOOR" in block.method
@@ -191,6 +198,8 @@ class DiagnosticReport:
             "coverage_complete": self.coverage_complete,
             "memory_complete": self.memory_complete, "keys_complete": self.keys_complete,
             "verified_a": self.verified_a, "verified_b": self.verified_b,
+            "data_access_checked_sectors": self.data_access_checked_sectors,
+            "protected_sectors": self.protected_sectors,
             "initial_state": self.initial_state,
             "initial_state_reason": self.initial_state_reason,
             "reason": self.reason, "warnings": list(self.warnings), "errors": list(self.errors),
@@ -800,10 +809,46 @@ class DiagnosticEngine:
                                        if block.number == sector.trailer else block
                                        for block in sectors[number].blocks)
                 sectors[number] = replace(sectors[number], blocks=updated_blocks)
+            authenticated = sectors[number].key_a_value if (
+                sectors[number].key_a == "Успешная аутентификация") else None
+            access_errors = []
+            if authenticated:
+                checked_blocks = []
+                for block in sectors[number].blocks:
+                    if block.kind == "Трейлер" or block.number == 0:
+                        checked_blocks.append(block)
+                        continue
+                    if self.stop():
+                        return replace(report, state="CANCELLED", reason="Остановлено оператором")
+                    if self.reader.identify() != card:
+                        return replace(report, state="PARTIAL",
+                                       reason="Карта снята или заменена при проверке чтения данных")
+                    try:
+                        ordinary = self.reader.read_block(block.number, "A", authenticated)
+                        if ordinary.upper() != raw[block.number]:
+                            access_errors.append(f"Сектор {number}, блок {block.number}: "
+                                                 "обычное и аппаратное чтение различаются")
+                        checked_blocks.append(replace(block, access="Чтение доступно обычным способом; "
+                                                      "Magic backdoor также доступен",
+                                                      method="MIFARE_AUTH+MAGIC_BACKDOOR"))
+                    except ReadDenied:
+                        checked_blocks.append(replace(block, access="Чтение запрещено ACL; "
+                                                      "через Magic backdoor данные доступны",
+                                                      method="MIFARE_DENIED+MAGIC_BACKDOOR"))
+                    except ConnectionFailure:
+                        raise
+                    except IssuerError as exc:
+                        if self.reader.identify() != card:
+                            return replace(report, state="PARTIAL",
+                                           reason="Карта снята или заменена при проверке чтения данных")
+                        access_errors.append(f"Сектор {number}, блок {block.number}: "
+                                             "обычное чтение не подтверждено")
+                        checked_blocks.append(replace(block, access="Обычное чтение не подтверждено"))
+                sectors[number] = replace(sectors[number], blocks=tuple(checked_blocks))
             report = replace(report, sectors=tuple(sectors), backdoor=None,
                              backdoor_status="PARTIAL_READ", backdoor_method="hf mf cgetsc --sec 0..15",
                              errors=report.errors + ((f"Сектор {number}: ACL/GPB различаются",)
-                                                     if mismatch else ()))
+                                                     if mismatch else ()) + tuple(access_errors))
             self._emit(report, f"Magic backdoor: сектор {number + 1}/16")
         state = self._adapter_state() or {}
         template = (state.get("magic_test") or {}).get("template")
@@ -838,6 +883,14 @@ class DiagnosticEngine:
         else:
             initial = "Исходное состояние не определено"
             initial_reason = "Нет эталона партии; отсутствие UID в истории не доказывает чистоту карты"
+        production_sl1 = state.get("sl1") or {}
+        existing_panel_key = (image.get(55, "")[:12] if production_sl1.get("kind") == "A"
+                              else image.get(55, "")[20:32])
+        if production_sl1.get("key") and existing_panel_key == production_sl1["key"]:
+            report = replace(report, warnings=report.warnings +
+                             ("На Magic-карте обнаружен производственный SL1 сектора 13. "
+                              "Аппаратный backdoor допускает чтение ключа; замените его в "
+                              "тестовой карте и оцените необходимость смены ключа панели.",))
         return replace(report, backdoor=True, backdoor_status="AVAILABLE",
                        initial_state=initial, initial_state_reason=initial_reason,
                        state="PARTIAL" if report.errors else "COMPLETED",

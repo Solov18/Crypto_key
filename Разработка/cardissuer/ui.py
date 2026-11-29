@@ -678,7 +678,8 @@ class Window:
                 f"Key A подтверждено: {report.verified_a}/{len(report.sectors)}    "
                 f"Key B подтверждено: {report.verified_b}/{len(report.sectors)}    "
                 f"ACL 0870FF / GPB 69 аппаратно: {report.hardware_acl_sectors}/{len(report.sectors)}    "
-                f"Защита подтверждена ключами: {report.protected_sectors}/{len(report.sectors)}    "
+                f"Обычное чтение данных Key A: проверено {report.data_access_checked_sectors}/{len(report.sectors)}, "
+                f"запрещено ACL в {report.protected_sectors}/{len(report.sectors)} секторах    "
                 f"Несоответствия выданной карты: {', '.join(mismatches) if mismatches else 'нет'}\n"
                 f"Исходное состояние: {report.initial_state}. {report.initial_state_reason}")
         else:
