@@ -556,10 +556,8 @@ class ProxmarkReader:
                                 output, re.I | re.M)
         magic_section = re.search(r"^\[=\]\s+--- Magic Tag Information\s*\r?\n\[=\]\s+<n/a>\s*$",
                                   output, re.I | re.M)
-        if fingerprint is None:
-            raise IssuerError("Iceman не определил производителя карты.")
         return CardIdentity(
-            fingerprint.group(1).strip(),
+            fingerprint.group(1).strip() if fingerprint else "Производитель не определён",
             bool(re.search(r"^\[\+\]\s+Backdoor key\.{2,}\s*[0-9A-F]{12}\b", output, re.I | re.M)),
             magic_section is None,
         )

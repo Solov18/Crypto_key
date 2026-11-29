@@ -215,7 +215,10 @@ def main():
         assert store.snapshot()["sl1"]["kind"] == "B"
         assert store.snapshot()["sl1"]["version"] == "2"
         assert store.snapshot()["active"] is None
-        assert store.snapshot()["legacy"]["allowed_data"]
+        assert not store.snapshot()["legacy"]["allowed_data"]
+        # The generic settings dialog no longer silently imports a batch template.
+        store.set_legacy_data(dict(settings.sector1_blocks))
+        store.allow_legacy_production_sl1(True)
         assert store.auto_readiness() == []
         def inspect_saved_settings():
             dialog = next(item for item in root.winfo_children() if isinstance(item, tk.Toplevel))

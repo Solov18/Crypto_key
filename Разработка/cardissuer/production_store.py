@@ -11,6 +11,7 @@ from .vault import load as decrypt, save as encrypt
 LEGACY_FUDAN_BATCH = "LEGACY_FUDAN_BATCH"
 CLEAN_MIFARE_1K = "CLEAN_MIFARE_1K"
 MAGIC_GEN1A_TEST = "MAGIC_GEN1A_TEST"
+VULNERABLE_CLASSIC_1K = "VULNERABLE_CLASSIC_1K"
 PRODUCTION_ACL = "0870FF"
 PRODUCTION_GPB = "69"
 CLEAN_FINGERPRINTS = frozenset({"NXP MIFARE Classic 1K"})
@@ -24,9 +25,10 @@ def _new_state() -> dict:
     return {
         "schema": 1, "active": None, "sl1": None,
         "legacy": {"enabled": False, "fingerprint": "Fudan FM11RF08S 0590",
-                   "registered": {}, "allowed_data": {}},
+                   "registered": {}, "allowed_data": {}, "production_sl1_allowed": False},
         "clean": {"enabled": False, "fingerprints": []},
         "magic_test": {"enabled": False, "template": None, "sl1": None},
+        "vulnerable": {"sl1": None},
         "trial": None,
         "cards": {},
     }
@@ -47,6 +49,8 @@ class ProductionStore:
             data.pop("admin", None)
             data.setdefault("magic_test", {"enabled": False, "template": None})
             data["magic_test"].setdefault("sl1", None)
+            data.setdefault("vulnerable", {"sl1": None})
+            data["legacy"].setdefault("production_sl1_allowed", False)
             data.setdefault("trial", None)
             return data
 
@@ -92,9 +96,12 @@ class ProductionStore:
         if magic and (not state["magic_test"]["enabled"] or
                       len(state["magic_test"]["template"] or {}) != 63):
             return ["Не сохранён полный эталон собственной партии Magic Gen1a."]
-        sl1 = state["magic_test"]["sl1"] if magic else state["sl1"]
+        weak = profile == VULNERABLE_CLASSIC_1K
+        sl1 = (state["magic_test"]["sl1"] if magic else
+               state["vulnerable"]["sl1"] if weak else state["sl1"])
         if sl1 is None:
-            return ["Не настроен отдельный тестовый SL1 для Magic Gen1a." if magic else
+            return ["Не настроен отдельный SL1 для уязвимых Classic 1K." if weak else
+                    "Не настроен отдельный тестовый SL1 для Magic Gen1a." if magic else
                     "Один раз настройте ключ панели SL1."]
         try:
             key = hex_field(sl1.get("key"), 12, "Ключ SL1")
@@ -104,10 +111,32 @@ class ProductionStore:
                 sl1.get("kind") not in ("A", "B") or not sl1.get("version") or
                 sl1.get("acl") != PRODUCTION_ACL or sl1.get("gpb") != PRODUCTION_GPB):
             return ["Настройка SL1 неполная или содержит запрещённый ключ."]
-        if magic:
+        if magic or weak:
             if state["sl1"] and key == state["sl1"]["key"]:
-                return ["Тестовый SL1 совпадает с производственным; выпуск Magic запрещён."]
+                return ["SL1 уязвимых карт совпадает с производственным; выпуск запрещён."]
         return []
+
+    def configure_vulnerable_sl1(self, kind: str, key: str, version: str) -> None:
+        """One panel key for weak Classic media; no per-vendor or per-UID enrollment."""
+        if kind not in ("A", "B") or not version.strip():
+            raise IssuerError("Укажите тип A/B и версию отдельного SL1 для уязвимых карт.")
+        key = hex_field(key, 12, "SL1 уязвимых карт")
+        if key in {"000000000000", "FFFFFFFFFFFF"} | INSECURE_SL1_KEYS:
+            raise IssuerError("Для уязвимых карт нужен отдельный действующий SL1.")
+        with self._lock:
+            state = self.snapshot()
+            if state["sl1"] and key == state["sl1"]["key"]:
+                raise IssuerError("SL1 уязвимых карт не должен совпадать с производственным.")
+            state["vulnerable"]["sl1"] = {"kind": kind, "key": key, "version": version.strip(),
+                                            "acl": PRODUCTION_ACL, "gpb": PRODUCTION_GPB}
+            self._save(state)
+
+    def allow_legacy_production_sl1(self, allowed: bool) -> None:
+        """Explicit policy for an already documented legacy batch only."""
+        with self._lock:
+            state = self.snapshot()
+            state["legacy"]["production_sl1_allowed"] = bool(allowed)
+            self._save(state)
 
     def configure_magic_test_sl1(self, kind: str, key: str, version: str) -> None:
         if kind not in ("A", "B") or not version.strip():
@@ -130,7 +159,8 @@ class ProductionStore:
         if missing:
             raise IssuerError(" ".join(missing))
         state = self.snapshot()
-        return state["magic_test"]["sl1"] if profile == MAGIC_GEN1A_TEST else state["sl1"]
+        return (state["magic_test"]["sl1"] if profile == MAGIC_GEN1A_TEST else
+                state["vulnerable"]["sl1"] if profile == VULNERABLE_CLASSIC_1K else state["sl1"])
 
     def pending_trial_uid(self) -> str | None:
         state = self.snapshot()
@@ -158,6 +188,9 @@ class ProductionStore:
             magic_sl1 = state["magic_test"].get("sl1")
             if magic_sl1 and key == magic_sl1["key"]:
                 raise IssuerError("Производственный SL1 не должен совпадать с тестовым ключом Magic.")
+            vulnerable_sl1 = state["vulnerable"].get("sl1")
+            if vulnerable_sl1 and key == vulnerable_sl1["key"]:
+                raise IssuerError("Производственный SL1 не должен совпадать с ключом уязвимых карт.")
             if any(v["status"] in ("PENDING", "PARTIAL") for v in state["cards"].values()):
                 raise IssuerError("Сначала разберите незавершённые операции.")
             state["sl1"] = {"kind": kind, "key": key, "version": version.strip(),
@@ -283,21 +316,21 @@ class ProductionStore:
         with self._lock:
             state = self.snapshot()
             if self.auto_readiness(profile) or profile not in (LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K,
-                                                         MAGIC_GEN1A_TEST):
+                                                         MAGIC_GEN1A_TEST, VULNERABLE_CLASSIC_1K):
                 raise IssuerError("Профиль выпуска не готов.")
             if uid in state["cards"]:
                 raise IssuerError("Карта уже проходила выпуск.")
             if profile == LEGACY_FUDAN_BATCH and not any(
                     value != "00" * 16 for value in state["legacy"]["allowed_data"].values()):
                 raise IssuerError("Эталон старой партии не настроен.")
-            if profile == CLEAN_MIFARE_1K and fingerprint not in (
-                    CLEAN_FINGERPRINTS | set(state["clean"]["fingerprints"])):
-                raise IssuerError("Тип чистой карты не разрешён.")
+            if profile == LEGACY_FUDAN_BATCH and not state["legacy"]["production_sl1_allowed"]:
+                raise IssuerError("Производственный SL1 на уязвимой Fudan не разрешён политикой.")
             if profile == MAGIC_GEN1A_TEST and (
                     fingerprint != "Magic Gen1a (Iceman)" or not state["magic_test"]["enabled"]
                     or not state["magic_test"]["template"]):
                 raise IssuerError("Эталон собственной тестовой партии Magic Gen1a не подтверждён.")
-            sl1 = state["magic_test"]["sl1"] if profile == MAGIC_GEN1A_TEST else state["sl1"]
+            sl1 = (state["magic_test"]["sl1"] if profile == MAGIC_GEN1A_TEST else
+                   state["vulnerable"]["sl1"] if profile == VULNERABLE_CLASSIC_1K else state["sl1"])
             used = {sl1["key"], "FFFFFFFFFFFF", "000000000000"}
             pairs = []
             for sector in range(16):

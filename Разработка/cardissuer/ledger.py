@@ -89,7 +89,8 @@ class IssuanceRepository:
             raise IssuerError("Журнал выдачи недоступен. Запись остановлена.") from None
 
     def profile(self, operation: str, profile: str) -> None:
-        if profile not in {"LEGACY_FUDAN_BATCH", "CLEAN_MIFARE_1K", "MAGIC_GEN1A_TEST"}:
+        if profile not in {"LEGACY_FUDAN_BATCH", "CLEAN_MIFARE_1K", "MAGIC_GEN1A_TEST",
+                           "VULNERABLE_CLASSIC_1K"}:
             raise IssuerError("Неизвестный профиль карты для журнала.")
         try:
             with self._transaction() as db:

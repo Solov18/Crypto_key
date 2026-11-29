@@ -21,7 +21,7 @@ from .issuance_view import IssuanceState, issuance_view
 from .model import Cancelled, Card, ConnectionFailure, IssuerError, save_client_path
 from .reader import CardSelectionUnconfirmed, MultipleDevices, ProxmarkReader
 from .production import ProductionIssuer, AlreadyIssued, RecoveryRequired
-from .production_store import LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K, MAGIC_GEN1A_TEST
+from .production_store import LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K, MAGIC_GEN1A_TEST, VULNERABLE_CLASSIC_1K
 from .paths import first_issue_root
 from .service import EDITABLE, LOCKED, UNREADABLE, UNSAFE, IssuerService, Report
 
@@ -43,6 +43,7 @@ PROFILE_NAMES = {
     LEGACY_FUDAN_BATCH: "Текущая партия Fudan",
     CLEAN_MIFARE_1K: "Новые чистые карты",
     MAGIC_GEN1A_TEST: "Собственные тестовые Magic Gen1a",
+    VULNERABLE_CLASSIC_1K: "Пустая Classic 1K с отдельным SL1",
 }
 
 
@@ -442,8 +443,8 @@ class Window:
                     state = self.production.store.snapshot()
                     self.profile_status.set(
                         "Готово к выдаче. Тип карты определяется автоматически." +
-                        (" Эталон старой партии ещё не задан: такие карты будут отклонены."
-                         if not state["legacy"]["allowed_data"] else ""))
+                        (" Для Fudan и чистой Magic нужен отдельный SL1: до его настройки такие карты не записываются."
+                         if state["vulnerable"]["sl1"] is None else ""))
                     if self.production.trial_uid:
                         trial = state.get("trial") or {}
                         if trial.get("uid") != self.production.trial_uid:
@@ -616,6 +617,9 @@ class Window:
                     verification += (" Аппаратная особенность: у чипа обнаружен дополнительный доступ (backdoor). "
                                      "Новые ключи и ACL не устраняют этот путь; используйте карту только в "
                                      "рамках разрешённой партии.")
+                elif payload.hardware_reason == "FUDAN_RISK":
+                    verification += (" Fudan: производитель определён, но отсутствие аппаратного "
+                                     "обхода защиты не подтверждено. Использован отдельный SL1.")
                 elif payload.hardware_reason == "MAGIC_UNKNOWN":
                     verification += (" Аппаратная особенность: признаки Magic нельзя исключить. "
                                      "Защита от дополнительного доступа к чипу не подтверждена.")
@@ -1490,22 +1494,27 @@ class Window:
         self.root.wait_window(dialog)
         return result[0]
 
-    def _settings_dialog(self) -> None:
+    def _settings_dialog(self, *, vulnerable: bool = False) -> None:
         assert self.production is not None
         store = self.production.store
-        current = store.snapshot()["sl1"]
+        current = (store.snapshot()["vulnerable"]["sl1"] if vulnerable else
+                   store.snapshot()["sl1"])
         dialog = tk.Toplevel(self.root)
         dialog.withdraw()
-        dialog.title("Настройки выдачи · ключ панели")
+        dialog.title("Настройки выдачи · SL1 уязвимых карт" if vulnerable else
+                     "Настройки выдачи · ключ панели")
         dialog.transient(self.root)
         dialog.resizable(False, False)
         dialog.minsize(520, 1)
         frame = ttk.Frame(dialog, padding=20)
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="Ключ панели SL1", font=(UI_FONT, 14, "bold")).pack(anchor="w")
+        ttk.Label(frame, text="Отдельный SL1 для уязвимых Classic 1K" if vulnerable else "Ключ панели SL1",
+                  font=(UI_FONT, 14, "bold")).pack(anchor="w")
         status = tk.StringVar(master=dialog, value=(
             "SL1 настроен. Сохранённое значение показано ниже."
-            if current else "Один раз укажите действующий ключ панели для сектора 13."))
+            if current else "Укажите отдельный ключ панели для уязвимых карт; он должен "
+            "отличаться от производственного SL1." if vulnerable else
+            "Один раз укажите действующий ключ панели для сектора 13."))
         ttk.Label(frame, textvariable=status, wraplength=470).pack(anchor="w", pady=(5, 14))
         ttk.Label(frame, text="Сектор: 13 (фиксирован)").pack(anchor="w", pady=(0, 10))
         ttk.Label(frame, text="Тип ключа панели").pack(anchor="w")
@@ -1534,10 +1543,10 @@ class Window:
 
         def save() -> None:
             try:
-                state = store.snapshot()
-                if not state["legacy"]["allowed_data"] and self.service.settings.sector1_blocks:
-                    store.set_legacy_data(dict(self.service.settings.sector1_blocks))
-                store.configure_sl1(kind.get(), secret.get().strip(), version.get())
+                if vulnerable:
+                    store.configure_vulnerable_sl1(kind.get(), secret.get().strip(), version.get())
+                else:
+                    store.configure_sl1(kind.get(), secret.get().strip(), version.get())
             except (IssuerError, OSError) as exc:
                 error.set(str(exc) if isinstance(exc, IssuerError) else
                           "Не удалось сохранить настройку в защищённом хранилище Windows.")
@@ -1546,7 +1555,9 @@ class Window:
                 return
             secret.set("")
             self._buttons()
-            self.status.set("Ключ панели SL1 сохранён. Сценарий карты определяется автоматически.")
+            self.status.set("Отдельный SL1 сохранён; пустые уязвимые карты допускаются "
+                            "только после полной проверки." if vulnerable else
+                            "Ключ панели SL1 сохранён. Сценарий карты определяется автоматически.")
             dialog.destroy()
 
         def maintenance() -> None:
@@ -1554,6 +1565,10 @@ class Window:
             self._maintenance_dialog()
 
         ttk.Button(buttons, text="Обслуживание…", command=maintenance).pack(side="left")
+        if not vulnerable:
+            ttk.Button(buttons, text="SL1 для Fudan / Magic…",
+                       command=lambda: (dialog.destroy(), self.root.after_idle(
+                           lambda: self._settings_dialog(vulnerable=True)))).pack(side="left", padx=(8, 0))
         ttk.Button(buttons, text="Закрыть", command=dialog.destroy).pack(side="right")
         ttk.Button(buttons, text="Сохранить", command=save).pack(side="right", padx=(0, 8))
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
@@ -1575,6 +1590,10 @@ class Window:
         old = state["legacy"]["allowed_data"]
         ttk.Label(frame, text=(f"Старая партия: эталон {len(old)} блоков" if old else
                                "Старая партия: эталон не настроен"), wraplength=440).pack(anchor="w", pady=(8, 2))
+        ttk.Label(frame, text=("Производственный SL1 на старой Fudan: разрешён" if
+                               state["legacy"]["production_sl1_allowed"] else
+                               "Производственный SL1 на старой Fudan: запрещён"),
+                  wraplength=440).pack(anchor="w", pady=(0, 6))
         ttk.Label(frame, text=f"Чистые карты: {len(state['clean']['fingerprints'])} дополнительно разрешённых типов",
                   wraplength=440).pack(anchor="w", pady=(0, 12))
         magic_config = state.get("magic_test") or {}
@@ -1619,6 +1638,20 @@ class Window:
                         return
                     store.quarantine(uid.strip().upper())
                     self.status.set("Незавершённая карта изолирована.")
+                elif action == "legacy_policy":
+                    if state["legacy"]["production_sl1_allowed"]:
+                        store.allow_legacy_production_sl1(False)
+                        self.status.set("Производственный SL1 на старой Fudan запрещён.")
+                    elif not state["legacy"]["allowed_data"]:
+                        raise IssuerError("Нет известного эталона старых данных Fudan.")
+                    elif messagebox.askyesno(
+                            "Риск аппаратного обхода",
+                            "Разрешить производственный SL1 только для ранее настроенной "
+                            "партии Fudan с известными старыми данными? Аппаратный backdoor "
+                            "может обойти секторные ключи и ACL. Это не разрешает неизвестные "
+                            "данные или другие партии.", parent=self.root):
+                        store.allow_legacy_production_sl1(True)
+                        self.status.set("Разрешена только старая Fudan с подтверждённым эталоном.")
                 elif action == "magic":
                     if not self.connected:
                         raise IssuerError("Сначала подключите Proxmark3.")
@@ -1647,6 +1680,7 @@ class Window:
             ("Задать эталон блоков 4 и 5…", "manual"),
             ("Подтвердить тип чистой карты со считывателя", "clean"),
             ("Сохранить эталон собственной тестовой Magic Gen1a", "magic"),
+            ("Политика производственного SL1 на старой Fudan…", "legacy_policy"),
             ("Изолировать незавершённую карту…", "quarantine"),
         ):
             ttk.Button(frame, text=text, command=lambda value=action: run(value)).pack(fill="x", pady=3)

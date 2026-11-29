@@ -39,6 +39,14 @@ class SafetyTests(unittest.TestCase):
             with self.assertRaises(IssuerError):
                 self.reader.inspect_card(self.card)
 
+    def test_unknown_manufacturer_is_reported_without_erasing_card_facts(self):
+        output = INFO.replace("[=] --- Fingerprint\n[+] Fudan FM11RF08S\n", "")
+        with patch.object(self.reader, "_command", return_value=(0, output)):
+            identity = self.reader.inspect_identity(self.card)
+        self.assertEqual(identity.fingerprint, "Производитель не определён")
+        self.assertFalse(identity.magic_unknown)
+        self.assertFalse(identity.has_backdoor)
+
     def test_ledger_marks_interrupted_operation_and_excludes_secrets(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "operations.sqlite3"

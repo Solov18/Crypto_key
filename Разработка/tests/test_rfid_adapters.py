@@ -40,19 +40,22 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(unsupported.adapter_id, "MAGIC_UNSUPPORTED")
         self.assertEqual(unsupported.write.status, UNAVAILABLE)
 
-    def test_fudan_requires_batch_reference_not_uid(self):
+    def test_fudan_requires_separate_sl1_not_batch_reference_or_uid(self):
         observation = MediaObservation("ISO14443-A", uid="12345678", sak="08",
                                        fingerprint="Fudan FM11RF08S 0590", backdoor_reported=True)
         _, blocked = select_adapter(observation)
         self.assertEqual(blocked.adapter_id, "FUDAN_CLASSIC_1K")
         self.assertEqual(blocked.write.status, UNAVAILABLE)
-        state = {"legacy": {"fingerprint": observation.fingerprint,
-                            "allowed_data": {"4": "AA" * 16}}}
+        state = {"vulnerable": {"sl1": {"kind": "A", "key": "C0DE00000008"}}}
         _, permitted_for_preflight = select_adapter(observation, state)
         self.assertEqual(permitted_for_preflight.write.status, CONDITIONAL)
+        legacy = {"legacy": {"fingerprint": observation.fingerprint,
+                              "production_sl1_allowed": True,
+                              "allowed_data": {"4": "AA" * 16}}}
+        self.assertEqual(select_adapter(observation, legacy)[1].write.status, CONDITIONAL)
         changed = MediaObservation("ISO14443-A", uid="12345678", sak="08",
                                    fingerprint="Fudan FM11RF08S 0590", backdoor=False)
-        self.assertEqual(select_adapter(changed, state)[1].write.status, UNAVAILABLE)
+        self.assertEqual(select_adapter(changed, state)[1].write.status, CONDITIONAL)
 
     def test_other_technologies_are_read_only(self):
         cases = ((MediaObservation("ISO14443-A", sak="18"), "CLASSIC_4K", 40),

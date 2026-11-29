@@ -166,15 +166,21 @@ class FudanAdapter(ClassicAdapter):
 
     def describe(self, observation: MediaObservation, state: dict | None) -> AdapterSelection:
         base = super().describe(observation, state)
-        legacy = (state or {}).get("legacy") or {}
-        approved = (observation.fingerprint == legacy.get("fingerprint") and
-                    observation.backdoor_reported and
-                    any(value != "00" * 16 for value in
-                        (legacy.get("allowed_data") or {}).values()))
-        reason = ("Только при совпадении эталона партии и всех исходных блоков; "
-                  "аппаратный backdoor остаётся ограничением защиты.")
-        write = _later(reason) if approved else _no("Эталон этой партии не подтверждён.")
-        protect = _later(reason) if approved else _no("Профиль партии не подтверждён.")
+        weak_sl1 = ((state or {}).get("vulnerable") or {}).get("sl1")
+        legacy = ((state or {}).get("legacy") or {})
+        known_legacy = bool(
+            observation.fingerprint == legacy.get("fingerprint") and
+            observation.backdoor_reported and legacy.get("production_sl1_allowed") and
+            any(value != "00" * 16 for value in (legacy.get("allowed_data") or {}).values()))
+        reason = ("Пустая карта допускается после проверки всех 16 секторов и исходных ключей; "
+                  "используется отдельный SL1. Аппаратный обход защиты может сохраняться."
+                  if weak_sl1 else "Только известные старые данные разрешённой партии; "
+                  "требуется полное совпадение памяти и подтверждение ключей.")
+        write = _later(reason) if weak_sl1 or known_legacy else _no(
+            "Для Fudan нужен отдельный SL1 или явно разрешённый старый профиль; "
+            "неизвестные данные не очищаются.")
+        protect = _later(reason) if weak_sl1 or known_legacy else _no(
+            "Профиль уязвимых карт не настроен.")
         return AdapterSelection(self.adapter_id, self.label, base.geometry,
                                 base.read, base.check_keys, write, protect, base.panel)
 
@@ -194,16 +200,19 @@ class MagicGen1aAdapter(ClassicAdapter):
     def describe(self, observation: MediaObservation, state: dict | None) -> AdapterSelection:
         base = super().describe(observation, state)
         config = (state or {}).get("magic_test") or {}
-        configured = bool(config.get("enabled") and config.get("template"))
-        reason = ("Только при полном совпадении с защищённым эталоном собственной тестовой партии; "
-                  "аппаратная запись ещё не испытана." if configured else
-                  "Один раз сохраните в DPAPI эталон собственной тестовой партии Magic Gen1a.")
+        configured = bool(config.get("enabled") and config.get("template") and config.get("sl1"))
+        blank_sl1 = bool(((state or {}).get("vulnerable") or {}).get("sl1"))
+        permitted = configured or blank_sl1
+        reason = ("Только после полного совпадения с защищённым эталоном и проверки ключей."
+                  if configured else "Пустая Classic 1K допускается после проверки всех блоков, "
+                  "исходных ключей и отдельного SL1." if blank_sl1 else
+                  "Для выдачи Magic нужен отдельный SL1 и подтверждённое исходное состояние.")
         return AdapterSelection(self.adapter_id, self.label, base.geometry,
                                 base.read, base.check_keys,
-                                _later(reason) if configured else _no(reason),
+                                _later(reason) if permitted else _no(reason),
                                 _later("ACL проверяется, но backdoor обходит его; защита от клонирования слабая.")
-                                if configured else _no("Аппаратный обход ACL возможен."),
-                                _later("Требуется проверка на реальной панели.") if configured else
+                                if permitted else _no("Аппаратный обход ACL возможен."),
+                                _later("Требуется проверка на реальной панели.") if permitted else
                                 _no("Совместимость с панелью для этой партии не подтверждена."))
 
     def write_trailer(self, reader: ProxmarkReader, card: Card,

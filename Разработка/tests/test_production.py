@@ -13,7 +13,8 @@ from cardissuer.ledger import IssuanceRepository
 from cardissuer.model import AuthFailure, Card, IssuerError, Settings, ZERO
 from cardissuer.production import ProductionIssuer
 from cardissuer.issuance_report import report_from_issue
-from cardissuer.production_store import CLEAN_MIFARE_1K, LEGACY_FUDAN_BATCH, ProductionStore
+from cardissuer.production_store import (CLEAN_MIFARE_1K, LEGACY_FUDAN_BATCH,
+                                         VULNERABLE_CLASSIC_1K, ProductionStore)
 from cardissuer.reader import CardIdentity, ReadDenied
 
 
@@ -82,6 +83,7 @@ class ProductionTests(unittest.TestCase):
         self.reader = FakeReader(self.settings)
         self.issuer = ProductionIssuer(self.reader, self.settings, self.store, self.ledger)
         self.store.configure_sl1("A", "C0DE00000009", "test-1")
+        self.store.allow_legacy_production_sl1(True)  # Existing legacy tests opt in explicitly.
 
     def test_fudan_batch_issues_without_uid_registration(self):
         self.reader.blocks[4] = "AA" * 16
@@ -122,15 +124,18 @@ class ProductionTests(unittest.TestCase):
             self.issuer.register_candidate(self.reader.card)
         self.assertFalse(self.reader.writes)
 
-    def test_blank_or_incomplete_fudan_is_not_the_known_batch(self):
+    def test_blank_fudan_uses_separate_sl1_but_incomplete_batch_is_rejected(self):
         self.store.set_legacy_data({4: "AA" * 16, 5: "BB" * 16})
-        for contents in ({}, {4: "AA" * 16}):
-            with self.subTest(contents=contents):
-                self.reader.blocks.update({4: ZERO, 5: ZERO})
-                self.reader.blocks.update(contents)
-                with self.assertRaisesRegex(IssuerError, "исходные данные|Исходные данные"):
-                    self.issuer.issue(self.reader.card)
-                self.assertFalse(self.reader.writes)
+        self.store.configure_vulnerable_sl1("A", "C0DE00000008", "weak-test")
+        self.reader.blocks[4] = "AA" * 16
+        with self.assertRaisesRegex(IssuerError, "исходные данные|неизвестного происхождения"):
+            self.issuer.issue(self.reader.card)
+        self.assertFalse(self.reader.writes)
+        self.reader.blocks[4] = ZERO
+        result = self.issuer.issue(self.reader.card)
+        self.assertEqual(result.profile, VULNERABLE_CLASSIC_1K)
+        self.assertEqual(self.reader.blocks[55][:12], "C0DE00000008")
+        self.assertEqual(len(self.reader.writes), 16)
 
     def test_interrupted_write_stays_partial(self):
         self.reader.blocks[4] = "AA" * 16
@@ -426,16 +431,77 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(self.reader.blocks[55][20:], "C0DE00000009")
         self.assertNotEqual(self.reader.blocks[51][20:], "C0DE00000009")
 
-    def test_clean_fudan_requires_one_time_type_approval(self):
-        with self.assertRaisesRegex(IssuerError, "эталона партии"):
+    def test_clean_fudan_requires_separate_sl1_not_type_approval(self):
+        with self.assertRaisesRegex(IssuerError, "отдельный SL1"):
             self.issuer.issue(self.reader.card)
         self.assertFalse(self.reader.writes)
-        self.assertEqual(self.issuer.register_clean_type(self.reader.card), "Fudan FM11RF08S 0590")
-        self.assertFalse(self.reader.writes)
+        self.store.configure_vulnerable_sl1("A", "C0DE00000008", "weak-test")
         result = self.issuer.issue(self.reader.card)
-        self.assertEqual(result.profile, CLEAN_MIFARE_1K)
+        self.assertEqual(result.profile, VULNERABLE_CLASSIC_1K)
         self.assertTrue(result.hardware_limited)
         self.assertEqual(len(self.reader.writes), 16)
+
+    def test_unlisted_classic_manufacturer_uses_verified_blank_state(self):
+        self.reader.fudan = False
+        self.reader.inspect_identity = lambda card: CardIdentity("Новый производитель 0490", False, False)
+        result = self.issuer.issue(self.reader.card)
+        self.assertEqual(result.profile, CLEAN_MIFARE_1K)
+        self.assertEqual(len(self.reader.writes), 16)
+        self.assertNotIn(0, self.reader.writes)
+
+    def test_new_fudan_0490_batch_is_not_bound_to_0590_template(self):
+        self.reader.inspect_identity = lambda card: CardIdentity("Fudan FM11RF08S 0490", False, False)
+        self.store.configure_vulnerable_sl1("A", "C0DE00000008", "weak-test")
+        result = self.issuer.issue(self.reader.card)
+        self.assertEqual(result.profile, VULNERABLE_CLASSIC_1K)
+        self.assertEqual(result.hardware_reason, "FUDAN_RISK")
+        self.assertEqual(len(self.reader.writes), 16)
+
+    def test_unlisted_classic_with_unknown_data_is_not_cleared(self):
+        self.reader.fudan = False
+        self.reader.inspect_identity = lambda card: CardIdentity("Новый производитель 0490", False, False)
+        self.reader.blocks[4] = "87" * 16
+        with self.assertRaisesRegex(IssuerError, "Блок 4: данные неизвестного происхождения"):
+            self.issuer.issue(self.reader.card)
+        self.assertFalse(self.reader.writes)
+
+    def test_legacy_production_sl1_requires_explicit_policy(self):
+        self.store.allow_legacy_production_sl1(False)
+        self.store.set_legacy_data({4: "AA" * 16, 5: "BB" * 16})
+        self.reader.blocks[4], self.reader.blocks[5] = "AA" * 16, "BB" * 16
+        with self.assertRaisesRegex(IssuerError, "политик"):
+            self.issuer.issue(self.reader.card)
+        self.assertFalse(self.reader.writes)
+
+    def test_weak_sl1_cannot_equal_production_after_reconfiguration(self):
+        self.store.configure_vulnerable_sl1("A", "C0DE00000008", "weak-test")
+        with self.assertRaisesRegex(IssuerError, "совпадать"):
+            self.store.configure_sl1("A", "C0DE00000008", "new-production")
+
+    def test_blank_weak_partial_resumes_only_with_unchanged_factory_image(self):
+        self.store.configure_vulnerable_sl1("A", "C0DE00000008", "weak-test")
+        self.reader.read_profile_image = lambda card, key, progress=None: dict(self.reader.blocks)
+        self.reader.fail_after = 0
+        with self.assertRaises(IssuerError):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(self.store.card_status(self.reader.card.uid), "PARTIAL")
+        self.reader.fail_after = None
+        result = self.issuer.issue(self.reader.card)
+        self.assertEqual(result.profile, VULNERABLE_CLASSIC_1K)
+        self.assertEqual(self.store.card_status(self.reader.card.uid), "ISSUED")
+        self.assertEqual(len(self.reader.writes), 16)
+
+    def test_blank_partial_with_changed_data_is_not_resumed(self):
+        self.reader.fudan = False
+        self.reader.read_profile_image = lambda card, key, progress=None: dict(self.reader.blocks)
+        self.reader.fail_after = 0
+        with self.assertRaises(IssuerError):
+            self.issuer.issue(self.reader.card)
+        self.reader.fail_after = None
+        self.reader.blocks[4] = "87" * 16
+        with self.assertRaisesRegex(IssuerError, "Блок 4"):
+            self.issuer.issue(self.reader.card)
+        self.assertFalse(self.reader.writes)
 
     def test_approved_clean_type_never_overrides_unknown_legacy_data(self):
         self.store.set_legacy_data({4: "AA" * 16, 5: "BB" * 16})

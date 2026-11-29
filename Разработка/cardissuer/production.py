@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from .ledger import IssuanceRepository
 from .model import AuthFailure, Cancelled, Card, ConnectionFailure, FACTORY_ACL, IssuerError, Settings, ZERO
-from .production_store import CLEAN_FINGERPRINTS, CLEAN_MIFARE_1K, LEGACY_FUDAN_BATCH, MAGIC_GEN1A_TEST, ProductionStore
+from .production_store import CLEAN_MIFARE_1K, LEGACY_FUDAN_BATCH, MAGIC_GEN1A_TEST, VULNERABLE_CLASSIC_1K, ProductionStore
 from .reader import CardIdentity, MagicIdentity, ProxmarkReader, ReadDenied
 from .rfid_adapters import MagicGen1aAdapter
 from .timing import CardTiming
@@ -219,11 +219,12 @@ class ProductionIssuer:
             if identity.fingerprint != state["legacy"]["fingerprint"] or not identity.has_backdoor:
                 raise IssuerError("Карта не соответствует типу текущей партии Fudan.")
         elif profile == CLEAN_MIFARE_1K:
-            approved = identity.fingerprint in state["clean"]["fingerprints"]
-            standard = (identity.fingerprint in CLEAN_FINGERPRINTS and
-                        not identity.has_backdoor and not identity.magic_unknown)
-            if not allow_unlisted_clean and not (approved or standard):
-                raise IssuerError("Тип карты не разрешён для профиля чистых карт.")
+            if (identity.has_backdoor or identity.magic_unknown or
+                    identity.fingerprint.lower().startswith(("fudan ", "magic "))):
+                raise IssuerError("Аппаратные особенности требуют отдельного SL1 для уязвимых карт.")
+        elif profile == VULNERABLE_CLASSIC_1K:
+            if not (identity.has_backdoor or identity.fingerprint.lower().startswith("fudan ")):
+                raise IssuerError("Уязвимый тип карты не подтверждён для записи Classic 1K.")
         else:
             raise IssuerError("Неизвестный профиль выпуска.")
 
@@ -279,21 +280,43 @@ class ProductionIssuer:
         if not card.classic_1k:
             raise IssuerError("Тип карты не подтверждён для выпуска.")
         if isinstance(identity, MagicIdentity):
-            return MAGIC_GEN1A_TEST, self._preflight_magic(card, state, phase="PREFLIGHT")
+            magic_config = state.get("magic_test") or {}
+            template_mismatch = None
+            if magic_config.get("enabled") and len(magic_config.get("template") or {}) == 63:
+                try:
+                    return MAGIC_GEN1A_TEST, self._preflight_magic(card, state, phase="PREFLIGHT")
+                except (Cancelled, ConnectionFailure):
+                    raise
+                except IssuerError as exc:
+                    if self.trial_uid or "не совпадает с защищённым эталоном" not in str(exc):
+                        raise
+                    template_mismatch = str(exc)
+            # A new, blank Gen1a can use ordinary Classic commands after the
+            # same complete factory-key and block check as other weak media.
+            try:
+                return VULNERABLE_CLASSIC_1K, self._preflight(
+                    card, identity, VULNERABLE_CLASSIC_1K, state)
+            except IssuerError as exc:
+                if template_mismatch:
+                    raise IssuerError(template_mismatch + " " + str(exc)) from exc
+                raise
         candidates = []
         if (identity.fingerprint == state["legacy"]["fingerprint"] and identity.has_backdoor
                 and any(value != ZERO for value in state["legacy"]["allowed_data"].values())):
             candidates.append(LEGACY_FUDAN_BATCH)
-        if (identity.fingerprint in state["clean"]["fingerprints"] or
-                (identity.fingerprint in CLEAN_FINGERPRINTS and
-                 not identity.has_backdoor and not identity.magic_unknown)):
+        if identity.has_backdoor or identity.fingerprint.lower().startswith("fudan "):
+            candidates.append(VULNERABLE_CLASSIC_1K)
+        elif not identity.magic_unknown:
             candidates.append(CLEAN_MIFARE_1K)
         if not candidates:
-            raise IssuerError("Для этого типа карты нет подтверждённого эталона партии.")
+            raise IssuerError("Аппаратная разновидность карты не подтверждена для безопасной записи Classic 1K.")
         failures = []
         for profile in candidates:
             try:
-                return profile, self._preflight(card, identity, profile, state)
+                block0_hash = self._preflight(card, identity, profile, state)
+                if profile == LEGACY_FUDAN_BATCH and not state["legacy"]["production_sl1_allowed"]:
+                    raise IssuerError("Производственный SL1 на старой Fudan не разрешён политикой.")
+                return profile, block0_hash
             except (Cancelled, ConnectionFailure):
                 raise
             except IssuerError as exc:
@@ -369,31 +392,46 @@ class ProductionIssuer:
         return IssueResult(card.uid, MAGIC_GEN1A_TEST, identity.fingerprint, True,
                            "MAGIC_GEN1A", tuple(proofs), block0_data)
 
-    def _resume_legacy_before_trailers(self, card: Card, operation: str, state: dict) -> IssueResult:
-        """Resume a Fudan clear only if all 16 factory trailers remain intact.
+    def _resume_factory_before_trailers(self, card: Card, operation: str, state: dict,
+                                        profile: str) -> IssueResult:
+        """Resume a documented clear or blank card only while factory trailers remain intact.
 
         A card with even one changed/unknown trailer is deliberately left for
         manual recovery. This path never generates another set of keys.
         """
         record = state["cards"].get(card.uid) or {}
+        if profile == LEGACY_FUDAN_BATCH and not state["legacy"]["production_sl1_allowed"]:
+            raise RecoveryRequired("Продолжение с производственным SL1 на Fudan требует "
+                                   "явного разрешения политики в настройках.")
         identity = self._identity(card)
-        if (record.get("profile") != LEGACY_FUDAN_BATCH or
+        if (record.get("profile") != profile or
                 identity.fingerprint != record.get("fingerprint") or
-                identity.fingerprint != state["legacy"]["fingerprint"] or
-                not identity.has_backdoor):
+                not card.classic_1k):
+            raise RecoveryRequired("Тип незавершённой карты не совпадает с сохранённой записью.")
+        if (profile == LEGACY_FUDAN_BATCH and
+                (identity.fingerprint != state["legacy"]["fingerprint"] or not identity.has_backdoor)):
             raise RecoveryRequired("Тип незавершённой карты не совпадает с сохранённой партией Fudan.")
-        if self.store.auto_readiness(LEGACY_FUDAN_BATCH):
-            raise RecoveryRequired("Профиль партии Fudan больше не готов к восстановлению.")
+        if (profile == VULNERABLE_CLASSIC_1K and
+                not (identity.has_backdoor or identity.fingerprint.lower().startswith("fudan "))):
+            raise RecoveryRequired("Аппаратные признаки уязвимой карты изменились.")
+        if (profile == CLEAN_MIFARE_1K and
+                (identity.has_backdoor or identity.magic_unknown or
+                 identity.fingerprint.lower().startswith(("fudan ", "magic ")))):
+            raise RecoveryRequired("Аппаратные признаки чистой Classic 1K изменились.")
+        if self.store.auto_readiness(profile):
+            raise RecoveryRequired("Профиль карты больше не готов к восстановлению.")
         saved = self.store.card_keys(card.uid)
         if saved is None or saved[0] not in {"PENDING", "PARTIAL"}:
             raise RecoveryRequired("Сохранённые индивидуальные ключи недоступны.")
         keys = saved[1]
-        sl1 = state["sl1"]
+        sl1 = (state["vulnerable"]["sl1"] if profile == VULNERABLE_CLASSIC_1K
+               else state["sl1"])
         if (record.get("version") != sl1["version"] or
                 keys[13][0 if sl1["kind"] == "A" else 1] != sl1["key"]):
             raise RecoveryRequired("Настройка SL1 изменилась после прерванной выдачи.")
-        self.ledger.identity(operation, identity.fingerprint, True)
-        self.ledger.profile(operation, LEGACY_FUDAN_BATCH)
+        self.ledger.identity(operation, identity.fingerprint,
+                             identity.has_backdoor or identity.magic_unknown)
+        self.ledger.profile(operation, profile)
         self.ledger.profile_version(operation, record["version"])
         self._mark("recovery_factory_image")
         self._guard(card)
@@ -403,7 +441,7 @@ class ProductionIssuer:
         if (not image[0].startswith(card.uid) or
                 hashlib.sha256(bytes.fromhex(image[0])).hexdigest() != record.get("block0_hash")):
             raise RecoveryRequired("UID или блок 0 не совпадает с сохранённой картой.")
-        allowed = state["legacy"]["allowed_data"]
+        allowed = state["legacy"]["allowed_data"] if profile == LEGACY_FUDAN_BATCH else {}
         expected = dict(image)
         for block in range(1, 64):
             actual = image[block]
@@ -459,10 +497,18 @@ class ProductionIssuer:
                           f"Сектор {sector + 1}/16: Key A/B и ACL проверены")
         if self.reader.identify() != card:
             raise RecoveryRequired("UID изменился после восстановления.")
+        if isinstance(identity, MagicIdentity) and self._check_magic_block0(
+                card, self.reader.read_magic_block(card, 0)) != record["block0_hash"]:
+            raise RecoveryRequired("Magic Gen1a: блок 0 изменился после восстановления.")
         self.store.mark(card.uid, "ISSUED")
         self.ledger.finish(operation, "ISSUED")
-        return IssueResult(card.uid, LEGACY_FUDAN_BATCH, identity.fingerprint, True,
-                           "BACKDOOR", tuple(proofs), image[0])
+        hardware_limited = (profile == VULNERABLE_CLASSIC_1K or identity.has_backdoor or
+                            identity.magic_unknown)
+        return IssueResult(card.uid, profile, identity.fingerprint, hardware_limited,
+                           "MAGIC_GEN1A" if isinstance(identity, MagicIdentity) else
+                           "BACKDOOR" if identity.has_backdoor else
+                           "FUDAN_RISK" if profile == VULNERABLE_CLASSIC_1K else
+                           "NONE", tuple(proofs), image[0])
 
     def verify_issued(self, card: Card) -> IssuedCheck:
         """Read-only check of a registered card against DPAPI and SQLite evidence."""
@@ -560,10 +606,11 @@ class ProductionIssuer:
                         state["cards"].get(card.uid) or {}).get("profile") == MAGIC_GEN1A_TEST:
                     reserved = True
                     return self._resume_magic(card, operation, state)
-                if status in {"PENDING", "PARTIAL"} and (
-                        state["cards"].get(card.uid) or {}).get("profile") == LEGACY_FUDAN_BATCH:
+                resumable = (state["cards"].get(card.uid) or {}).get("profile")
+                if status in {"PENDING", "PARTIAL"} and resumable in {
+                        LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K, VULNERABLE_CLASSIC_1K}:
                     reserved = True
-                    return self._resume_legacy_before_trailers(card, operation, state)
+                    return self._resume_factory_before_trailers(card, operation, state, resumable)
                 raise RecoveryRequired("Карта имеет незавершённый выпуск. Отложите её для администратора.")
             identity = self._identity(card)
             if self.trial_uid and not isinstance(identity, MagicIdentity):
@@ -580,7 +627,10 @@ class ProductionIssuer:
             self.ledger.profile(operation, profile)
             if profile == MAGIC_GEN1A_TEST and not self.trial_uid:
                 self.ledger.profile_version(operation, state["magic_test"]["sl1"]["version"])
+            elif profile == VULNERABLE_CLASSIC_1K:
+                self.ledger.profile_version(operation, state["vulnerable"]["sl1"]["version"])
             name = ("старая партия" if profile == LEGACY_FUDAN_BATCH else
+                    "пустая карта с отдельным SL1" if profile == VULNERABLE_CLASSIC_1K else
                     "тестовая партия Magic Gen1a" if profile == MAGIC_GEN1A_TEST else "чистая карта")
             self.progress(16, "PREFLIGHT", f"Исходное состояние проверено: {name}")
             # A fresh full preflight immediately before reserving secrets and writing.
@@ -732,7 +782,7 @@ class ProductionIssuer:
             self._mark("final_uid_and_block0")
             if self.reader.identify() != card:
                 raise IssuerError("Карта не подтверждена после записи всех секторов.")
-            if profile == MAGIC_GEN1A_TEST:
+            if isinstance(identity, MagicIdentity):
                 block0_data = self.reader.read_magic_block(card, 0)
                 if self._check_magic_block0(card, block0_data) != block0_hash:
                     raise IssuerError("Magic Gen1a: блок 0 изменился во время выпуска.")
@@ -745,9 +795,11 @@ class ProductionIssuer:
                 # The card is already verified and the protected key store is authoritative.
                 raise IssuerError("Карта выпущена, но запись истории не подтверждена. Передайте её администратору.")
             return IssueResult(card.uid, profile, identity.fingerprint,
-                               identity.has_backdoor or identity.magic_unknown,
-                               "MAGIC_GEN1A" if profile == MAGIC_GEN1A_TEST else
+                               profile == VULNERABLE_CLASSIC_1K or identity.has_backdoor or
+                               identity.magic_unknown,
+                               "MAGIC_GEN1A" if isinstance(identity, MagicIdentity) else
                                "BACKDOOR" if identity.has_backdoor else
+                               "FUDAN_RISK" if profile == VULNERABLE_CLASSIC_1K else
                                "MAGIC_UNKNOWN" if identity.magic_unknown else "",
                                tuple(proofs), block0_data)
         except Exception as exc:

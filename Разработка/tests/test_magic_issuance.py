@@ -12,7 +12,7 @@ from cardissuer.diagnostics import DiagnosticEngine
 from cardissuer.issuance_report import report_from_issue
 from cardissuer.model import Card, IssuerError, Settings, ZERO
 from cardissuer.production import AlreadyIssued, ProductionIssuer, RecoveryRequired
-from cardissuer.production_store import MAGIC_GEN1A_TEST, ProductionStore
+from cardissuer.production_store import MAGIC_GEN1A_TEST, VULNERABLE_CLASSIC_1K, ProductionStore
 from cardissuer.reader import CardIdentity, MagicIdentity
 from tools.merge_magic_trial import merge
 from tests.test_production import FakeReader
@@ -82,11 +82,23 @@ class MagicIssuanceTests(unittest.TestCase):
         self.store.configure_magic_test_sl1("A", "C0DE00000005", "magic-test-1")
         return block0_hash
 
-    def test_missing_template_rejects_before_reserving_or_writing(self):
-        with self.assertRaisesRegex(IssuerError, "эталон"):
+    def test_nonfactory_magic_without_template_rejects_before_reserving_or_writing(self):
+        with self.assertRaisesRegex(IssuerError, "исходные ключи или ACL"):
             self.issuer.issue(self.reader.card)
         self.assertEqual(self.reader.writes, [])
         self.assertIsNone(self.store.card_status(self.reader.card.uid))
+
+    def test_blank_magic_uses_verified_factory_state_without_batch_template(self):
+        for sector in range(16):
+            self.reader.blocks[sector * 4 + 3] = (
+                self.settings.factory_a + "FF078069" + self.settings.factory_b)
+        self.store.configure_vulnerable_sl1("A", "C0DE00000008", "weak-test")
+        result = self.issuer.issue(self.reader.card)
+        self.assertEqual(result.profile, VULNERABLE_CLASSIC_1K)
+        self.assertEqual(result.hardware_reason, "MAGIC_GEN1A")
+        self.assertEqual(len(self.reader.writes), 16)
+        self.assertEqual(self.reader.blocks[55][:12], "C0DE00000008")
+        self.assertNotIn(0, self.reader.writes)
 
     def test_matching_hardware_image_with_unverified_keys_is_not_writable(self):
         self._capture(self.reader.card)

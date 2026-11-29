@@ -116,6 +116,7 @@ class DiagnosticTests(unittest.TestCase):
             store = ProductionStore(path)
             store.configure_sl1("B", "C0DE00000009", "1")
             store.set_legacy_data({4: "AA" * 16, 5: "BB" * 16})
+            store.allow_legacy_production_sl1(True)
             reader = IssuedDiagnosticReader(self.settings)
             reader.blocks[4], reader.blocks[5] = "AA" * 16, "BB" * 16
             issuer = ProductionIssuer(reader, self.settings, store,
