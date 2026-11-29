@@ -638,8 +638,7 @@ class Window:
         self.adapter_info.set(report.adapter.summary() if report.adapter else "")
         title = ("ИДЁТ ДИАГНОСТИКА — НЕ УБИРАЙТЕ КАРТУ" if report.state in
                  {"DETECTING", "IDENTIFIED", "READING_SECTORS"} else
-                 "ДИАГНОСТИКА ЗАВЕРШЕНА ПОЛНОСТЬЮ" if report.coverage_complete else
-                 "ДИАГНОСТИКА ЗАВЕРШЕНА — ДАННЫЕ ЧАСТИЧНЫЕ" if report.state == "COMPLETED" else
+                 "ДИАГНОСТИКА ЗАВЕРШЕНА" if report.state == "COMPLETED" else
                  "ДИАГНОСТИКА ЗАВЕРШЕНА ЧАСТИЧНО" if report.state == "PARTIAL" else
                  "ДИАГНОСТИКА ОСТАНОВЛЕНА" if report.state == "CANCELLED" else
                  "ОШИБКА ДИАГНОСТИКИ")
@@ -666,10 +665,12 @@ class Window:
             f"ATQA: {report.atqa or '—'}    SAK: {report.sak or '—'}    "
             f"Память: {memory if memory is not None else '—'} байт "
             f"({'подтверждена чтением' if report.read_blocks == report.block_count and report.block_count else 'геометрия по SAK'})\n"
-            f"Блоки: {report.read_blocks}/{report.block_count or '—'}; обычное чтение: {report.normal_read_blocks}; "
-            f"аппаратное: {report.hardware_read_blocks}; недоступно: {report.inaccessible_blocks}; "
-            f"ошибки: {len(report.errors)}; "
-            f"проверка ключей: {report.verified_a + report.verified_b}/{report.sector_count * 2 if report.sectors else '—'}")
+            f"Чтение памяти: {report.read_blocks}/{report.block_count or '—'} "
+            f"({'полное' if report.memory_complete else 'неполное'}); "
+            f"обычное: {report.normal_read_blocks}; аппаратное: {report.hardware_read_blocks}. "
+            f"Проверка ключей: {report.verified_a + report.verified_b}/"
+            f"{report.sector_count * 2 if report.sectors else '—'} "
+            f"({'полная' if report.keys_complete else 'неполная'}); ошибок: {len(report.errors)}")
         if report.sectors:
             mismatches = [str(s.number) for s in report.sectors
                           if report.stored_status and not s.protected]
@@ -678,15 +679,18 @@ class Window:
                 f"Key B подтверждено: {report.verified_b}/{len(report.sectors)}    "
                 f"ACL 0870FF / GPB 69 аппаратно: {report.hardware_acl_sectors}/{len(report.sectors)}    "
                 f"Защита подтверждена ключами: {report.protected_sectors}/{len(report.sectors)}    "
-                f"Несоответствия выданной карты: {', '.join(mismatches) if mismatches else 'нет'}")
+                f"Несоответствия выданной карты: {', '.join(mismatches) if mismatches else 'нет'}\n"
+                f"Исходное состояние: {report.initial_state}. {report.initial_state_reason}")
         else:
             self.diagnostic_summary.set("")
         self.diagnostic_notice.set(
             (report.reason or "Блоки не прочитаны; содержимое карты не определено.")
             if report.read_blocks == 0 and report.inaccessible_blocks else
             f"Частичный результат: {report.reason}" if report.state == "PARTIAL" and report.reason else
-            "Аппаратное содержимое прочитано; значения Key A/B и обычная аутентификация подтверждены не для всех секторов."
-            if report.state == "COMPLETED" and report.sectors and not report.coverage_complete else
+            f"Память: {report.read_blocks}/{report.block_count}; ключи: "
+            f"{report.verified_a + report.verified_b}/{report.sector_count * 2}. "
+            "Неподтверждённые значения ключей не выводятся."
+            if report.state == "COMPLETED" and report.sectors and not report.keys_complete else
             "Выберите сектор слева: доступные данные блоков появятся справа."
             if report.sectors or report.pages else "")
         self.diagnostic_notice_label.configure(

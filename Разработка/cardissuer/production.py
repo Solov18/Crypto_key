@@ -125,6 +125,20 @@ class ProductionIssuer:
         for block in range(1, 64):
             if image[block] != template.get(str(block)):
                 raise IssuerError(f"Magic Gen1a: блок {block} не совпадает с защищённым эталоном; запись запрещена.")
+        for sector in range(16):
+            trailer = image[sector * 4 + 3]
+            for kind, key in (("A", trailer[:12]), ("B", trailer[20:32])):
+                self._guard(card)
+                try:
+                    observed = self.reader.read_block(sector * 4 + 3, kind, key)
+                except IssuerError as exc:
+                    raise IssuerError(
+                        f"Magic Gen1a: исходный Key {kind} сектора {sector} не подтверждён "
+                        "обычной аутентификацией; запись запрещена.") from exc
+                if len(observed) != 32 or observed[12:20].upper() != trailer[12:20]:
+                    raise IssuerError(
+                        f"Magic Gen1a: ответ трейлера сектора {sector} не совпал с "
+                        "исходным ACL/GPB; запись запрещена.")
         block0_hash = self._check_magic_block0(card, image[0])
         if self.trial_uid:
             trial = state.get("trial") or {}

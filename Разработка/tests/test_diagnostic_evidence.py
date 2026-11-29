@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from cardissuer.diagnostics import DiagnosticEngine
-from cardissuer.model import ConnectionFailure, Settings
+from cardissuer.model import AuthFailure, ConnectionFailure, Settings
 from cardissuer.reader import BackdoorAmbiguous, BackdoorUnavailable
 from tests.test_diagnostics import DiagnosticReader
 
@@ -39,6 +39,29 @@ class UnknownMagicReader(DiagnosticReader):
                 for number in range(sector * 4, sector * 4 + 4)}
 
 
+class AuthenticatedMagicReader(UnknownMagicReader):
+    def read_block(self, block, kind, key):
+        self.commands.append(f"hf mf rdbl --blk {block} -{kind.lower()}")
+        expected = "C0DE00000006" if kind == "A" else "C0DE00000001"
+        if key != expected:
+            raise AuthFailure("Неверный ключ")
+        return "0000000000000870FF69C0DE00000001"
+
+
+class TemplateStore:
+    def __init__(self, mismatch=False):
+        self.template = {str(n): ("C0DE000000060870FF69C0DE00000001" if n % 4 == 3
+                                   else "00" * 16) for n in range(1, 64)}
+        if mismatch:
+            self.template["4"] = "11" * 16
+
+    def snapshot(self):
+        return {"magic_test": {"enabled": True, "template": self.template}}
+
+    def card_keys(self, _uid):
+        return None
+
+
 class EvidenceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -65,6 +88,32 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(dict((field, status) for field, status, _ in report.evidence)["Backdoor"],
                          "AVAILABLE")
         self.assertFalse(any(" cset" in command or " wr" in command for command in reader.commands))
+
+    def test_magic_trailer_keys_require_normal_authentication(self):
+        reader = AuthenticatedMagicReader()
+        report = DiagnosticEngine(reader, self.settings, TemplateStore()).run()
+        self.assertEqual(report.state, "COMPLETED")
+        self.assertTrue(report.memory_complete)
+        self.assertTrue(report.keys_complete)
+        self.assertEqual((report.verified_a, report.verified_b), (16, 16))
+        self.assertEqual(report.sectors[13].key_a_value, "C0DE00000006")
+        self.assertEqual(report.sectors[13].key_b_value, "C0DE00000001")
+        self.assertEqual(report.sectors[13].key_a_origin, "MAGIC_BACKDOOR_AUTHENTICATED")
+        self.assertEqual(report.initial_state, "Эталон партии подтверждён")
+        self.assertEqual(report.normal_read_blocks, 16)
+        self.assertFalse(any(" cset" in command or " wr" in command for command in reader.commands))
+
+    def test_matching_uid_does_not_override_different_content(self):
+        report = DiagnosticEngine(AuthenticatedMagicReader(), self.settings,
+                                  TemplateStore(mismatch=True)).run()
+        self.assertEqual(report.initial_state, "Не совпадает с эталоном партии")
+        self.assertIn("блок: 4", report.initial_state_reason)
+
+    def test_memory_complete_does_not_imply_verified_keys(self):
+        report = DiagnosticEngine(UnknownMagicReader(), self.settings, TemplateStore()).run()
+        self.assertTrue(report.memory_complete)
+        self.assertFalse(report.keys_complete)
+        self.assertEqual(report.initial_state, "Память совпала с эталоном; ключи не подтверждены")
 
     def test_negative_ambiguous_and_timeout_are_not_success(self):
         for failure, expected in (("unavailable", "UNAVAILABLE"),

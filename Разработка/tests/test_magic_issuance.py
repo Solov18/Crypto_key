@@ -88,6 +88,20 @@ class MagicIssuanceTests(unittest.TestCase):
         self.assertEqual(self.reader.writes, [])
         self.assertIsNone(self.store.card_status(self.reader.card.uid))
 
+    def test_matching_hardware_image_with_unverified_keys_is_not_writable(self):
+        self._capture(self.reader.card)
+        original_read = self.reader.read_block
+
+        def reject_candidate(block, kind, key):
+            if block == 3 and kind == "A":
+                raise IssuerError("authentication rejected")
+            return original_read(block, kind, key)
+
+        self.reader.read_block = reject_candidate
+        with self.assertRaisesRegex(IssuerError, "исходный Key A сектора 0"):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(self.reader.writes, [])
+
     def test_capture_once_then_issue_and_verify_all_32_keys(self):
         self._capture(self.reader.card)
         restarted = ProductionStore(self.store_path)

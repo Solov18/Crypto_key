@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -80,6 +81,8 @@ class DiagnosticReport:
     reason: str = ""
     stored_status: str | None = None
     adapter: AdapterSelection | None = None
+    initial_state: str = "Не определено"
+    initial_state_reason: str = "Исходное состояние не проверено"
 
     @property
     def verified_a(self) -> int:
@@ -131,6 +134,16 @@ class DiagnosticReport:
         return False
 
     @property
+    def memory_complete(self) -> bool:
+        return bool(self.block_count and self.read_blocks == self.block_count)
+
+    @property
+    def keys_complete(self) -> bool:
+        return bool(self.sectors and len(self.sectors) == self.sector_count and
+                    self.verified_a == self.sector_count and
+                    self.verified_b == self.sector_count)
+
+    @property
     def evidence(self) -> tuple[tuple[str, str, str], ...]:
         """Field, confirmation state, and provenance for the displayed facts."""
         facts = [
@@ -145,9 +158,9 @@ class DiagnosticReport:
              "NO_BLOCKS_READ" if self.sectors else "NOT_APPLICABLE", "hf mf rdsc/rdbl"),
             ("Аппаратное чтение", "CONFIRMED" if self.hardware_read_blocks else self.backdoor_status,
              self.backdoor_method or "не проверялось"),
-            ("Key A/B", "CONFIRMED" if self.coverage_complete and self.sectors else
+            ("Key A/B", "CONFIRMED" if self.keys_complete else
              "PARTIAL" if self.verified_a or self.verified_b else "UNKNOWN",
-             "DPAPI или известный кандидат + физическая аутентификация"),
+             "DPAPI, известный ключ или трейлер Magic + обычная аутентификация"),
             ("ACL/GPB", "CONFIRMED" if any(s.acl for s in self.sectors) else "UNKNOWN",
              "трейлер: hf mf rdsc/rdbl или подтверждённое аппаратное чтение"),
             ("Запись", "CONDITIONAL" if self.adapter and self.adapter.write.status == "После проверки"
@@ -176,6 +189,10 @@ class DiagnosticReport:
             "normal_read_blocks": self.normal_read_blocks,
             "hardware_read_blocks": self.hardware_read_blocks,
             "coverage_complete": self.coverage_complete,
+            "memory_complete": self.memory_complete, "keys_complete": self.keys_complete,
+            "verified_a": self.verified_a, "verified_b": self.verified_b,
+            "initial_state": self.initial_state,
+            "initial_state_reason": self.initial_state_reason,
             "reason": self.reason, "warnings": list(self.warnings), "errors": list(self.errors),
             "evidence": [{"field": field, "status": status, "source": source}
                          for field, status, source in self.evidence],
@@ -200,6 +217,9 @@ class DiagnosticReport:
                      f"Секторов: {len(self.sectors)}/{self.sector_count}; "
                      f"прочитано блоков: {self.read_blocks}; недоступно: {self.inaccessible_blocks}",
                      f"Обычное чтение: {self.normal_read_blocks}; аппаратное: {self.hardware_read_blocks}",
+                     f"Полнота памяти: {self.read_blocks}/{self.block_count}; "
+                     f"проверка ключей: {self.verified_a + self.verified_b}/{self.sector_count * 2}",
+                     f"Исходное состояние: {self.initial_state}. {self.initial_state_reason}",
                      f"Backdoor: {self.backdoor_status}; способ: {self.backdoor_method or 'не проверялся'}"]
             lines.extend(f"Предупреждение: {w}" for w in self.warnings)
             if self.reason:
@@ -659,6 +679,7 @@ class DiagnosticEngine:
         report = replace(report, state="READING_SECTORS", reason="")
         self._emit(report, "Проверяем аппаратное чтение Magic Gen1a…")
         sectors = list(report.sectors)
+        image: dict[int, str] = {}
         for number, sector in enumerate(sectors):
             if self.stop():
                 return replace(report, state="CANCELLED", reason="Остановлено оператором")
@@ -708,6 +729,7 @@ class DiagnosticEngine:
                     return replace(report, state="PARTIAL", backdoor_status="AMBIGUOUS",
                                    backdoor_method="hf mf cgetsc", reason=reason,
                                    errors=report.errors + (reason,))
+            image.update(raw)
             trailer = raw[number * 4 + 3]
             acl, gpb = trailer[12:18], trailer[18:20]
             try:
@@ -720,7 +742,7 @@ class DiagnosticEngine:
                 method = "MIFARE_AUTH+MAGIC_BACKDOOR" if normal else "MAGIC_BACKDOOR"
                 if block.kind == "Трейлер":
                     access = (block.access + "; Magic backdoor также проверен" if normal else
-                              "ACL доступен через Magic backdoor; обычная аутентификация не подтверждена")
+                              "ACL доступен через Magic backdoor; обычное чтение трейлера пока не проверено")
                     blocks.append(replace(block, access=access, method=method))
                 elif normal:
                     blocks.append(replace(block, access=block.access + "; Magic backdoor также проверен",
@@ -728,22 +750,96 @@ class DiagnosticEngine:
                 else:
                     access = ("Чтение запрещено ACL; прочитано через Magic backdoor"
                               if block.access == "Чтение запрещено ACL" else
-                              "Прочитано через Magic backdoor; обычная аутентификация не подтверждена")
+                              "Прочитано через Magic backdoor; обычное чтение блока не проверялось")
                     blocks.append(BlockResult(block.number, block.kind, raw[block.number],
                                               access, _ascii(raw[block.number]), method))
             mismatch = bool(sector.acl and (sector.acl != acl or sector.gpb != gpb))
+            checks = {}
+            for kind, candidate in (("A", trailer[:12]), ("B", trailer[20:32])):
+                if (sector.key_a if kind == "A" else sector.key_b) == "Успешная аутентификация":
+                    continue
+                if self.stop():
+                    return replace(report, state="CANCELLED", reason="Остановлено оператором")
+                if self.reader.identify() != card:
+                    return replace(report, state="PARTIAL", reason="Карта снята или заменена при проверке ключей")
+                try:
+                    observed = self.reader.read_block(number * 4 + 3, kind, candidate)
+                    if not re.fullmatch(r"[0-9A-Fa-f]{32}", observed):
+                        raise IssuerError("Ответ трейлера не распознан")
+                    if observed[12:20].upper() != trailer[12:20]:
+                        checks[kind] = ("Не подтверждён: ACL/GPB в ответе различаются", None)
+                    else:
+                        checks[kind] = ("Успешная аутентификация", candidate)
+                except AuthFailure:
+                    checks[kind] = ("Ошибка аутентификации", None)
+                except ReadDenied:
+                    checks[kind] = ("Не подтверждён: трейлер закрыт для чтения", None)
+                except ConnectionFailure:
+                    raise
+                except IssuerError:
+                    if self.reader.identify() != card:
+                        return replace(report, state="PARTIAL", reason="Карта снята или заменена при проверке ключей")
+                    checks[kind] = ("Не подтверждён: ошибка чтения", None)
             sectors[number] = replace(
                 sector, blocks=tuple(blocks), acl=sector.acl or acl, gpb=sector.gpb or gpb,
                 conditions=sector.conditions or conditions,
+                key_a=checks.get("A", (sector.key_a, None))[0],
+                key_b=checks.get("B", (sector.key_b, None))[0],
+                key_a_value=checks.get("A", (None, sector.key_a_value))[1],
+                key_b_value=checks.get("B", (None, sector.key_b_value))[1],
+                key_a_origin="MAGIC_BACKDOOR_AUTHENTICATED" if checks.get("A", (None, None))[1]
+                else sector.key_a_origin,
+                key_b_origin="MAGIC_BACKDOOR_AUTHENTICATED" if checks.get("B", (None, None))[1]
+                else sector.key_b_origin,
                 warning="; ".join(filter(None, (sector.warning,
                     "ACL/GPB обычного и аппаратного чтения различаются" if mismatch else "",
-                    "Magic backdoor не подтверждает Key A/B и защиту от клонирования"))))
+                    "Magic Gen1a допускает клонирование; аппаратное чтение само по себе не подтверждает ключи"))))
+            if any(value == "Успешная аутентификация" for value, _ in checks.values()):
+                updated_blocks = tuple(replace(block, method="MIFARE_AUTH+MAGIC_BACKDOOR",
+                                               access="ACL доступен и подтверждён обычным чтением; Key A скрыт протоколом")
+                                       if block.number == sector.trailer else block
+                                       for block in sectors[number].blocks)
+                sectors[number] = replace(sectors[number], blocks=updated_blocks)
             report = replace(report, sectors=tuple(sectors), backdoor=None,
                              backdoor_status="PARTIAL_READ", backdoor_method="hf mf cgetsc --sec 0..15",
                              errors=report.errors + ((f"Сектор {number}: ACL/GPB различаются",)
                                                      if mismatch else ()))
             self._emit(report, f"Magic backdoor: сектор {number + 1}/16")
+        state = self._adapter_state() or {}
+        template = (state.get("magic_test") or {}).get("template")
+        if report.stored_status == "ISSUED" and self._card_record:
+            saved = self._card_record[1]
+            expected = {n: (saved[n // 4][0] + "0870FF69" + saved[n // 4][1]
+                            if n % 4 == 3 else "00" * 16) for n in range(1, 64)}
+            differences = [n for n in range(1, 64) if image.get(n) != expected[n]]
+            saved_hash = (state.get("cards") or {}).get(card.uid, {}).get("block0_hash")
+            block0_changed = bool(saved_hash and hashlib.sha256(bytes.fromhex(image[0])).hexdigest() != saved_hash)
+            if differences or block0_changed:
+                initial = "История выдачи есть; текущее состояние отличается"
+                initial_reason = (f"Первый отличающийся блок: {differences[0]}" if differences else
+                                  "Блок 0 отличается от сохранённого отпечатка")
+            elif report.keys_complete:
+                initial = "Ранее выдана Card Issuer; состояние подтверждено"
+                initial_reason = "Все 32 ключа, ACL/GPB и блоки совпали с записью выдачи"
+            else:
+                initial = "История выдачи есть; состояние не подтверждено"
+                initial_reason = "Фактические ключи не прошли полную обычную аутентификацию"
+        elif isinstance(template, dict) and len(template) == 63:
+            differences = [n for n in range(1, 64) if image.get(n) != template.get(str(n))]
+            if differences:
+                initial = "Не совпадает с эталоном партии"
+                initial_reason = f"Первый отличающийся блок: {differences[0]}; автоматическая перезапись запрещена"
+            elif report.keys_complete and not report.errors:
+                initial = "Эталон партии подтверждён"
+                initial_reason = "Все 63 блока, ACL/GPB и 32 ключа проверены; блок 0 не сравнивался с эталоном"
+            else:
+                initial = "Память совпала с эталоном; ключи не подтверждены"
+                initial_reason = "Совпадение памяти не даёт разрешения на запись без проверки ключей"
+        else:
+            initial = "Исходное состояние не определено"
+            initial_reason = "Нет эталона партии; отсутствие UID в истории не доказывает чистоту карты"
         return replace(report, backdoor=True, backdoor_status="AVAILABLE",
+                       initial_state=initial, initial_state_reason=initial_reason,
                        state="PARTIAL" if report.errors else "COMPLETED",
                        reason="Аппаратное чтение выполнено, но часть проверок дала ошибку"
                        if report.errors else "")
