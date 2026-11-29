@@ -17,6 +17,7 @@ from typing import Any
 from .demo import DemoReader
 from .diagnostics import DiagnosticEngine, DiagnosticReport
 from .issuance_report import report_from_issue
+from .issuance_view import IssuanceState, issuance_view
 from .model import Cancelled, Card, ConnectionFailure, IssuerError, save_client_path
 from .reader import MultipleDevices, ProxmarkReader
 from .production import ProductionIssuer, AlreadyIssued, RecoveryRequired
@@ -74,7 +75,13 @@ class Window:
         self.connected = False
         self.active: str | None = None
         self.closing = False
-        self.successes = self.failures = self.stopped = 0
+        self.successes = self.already_issued = self.rejected = self.failures = self.stopped = 0
+        self.success_uids: set[str] = set()
+        self.already_seen_uids: set[str] = set()
+        self.rejected_uids: set[str] = set()
+        self.issuance_state = IssuanceState.NO_DEVICE
+        self.current_media = ""
+        self.completed_sectors = 0
         self.seen: Card | None = None
         self.paused_for_card = False
         self.batch = tk.BooleanVar(value=False)
@@ -82,6 +89,8 @@ class Window:
         self.connection = tk.StringVar(value="Подключение…")
         self.card_title = tk.StringVar(value="Ожидание карты")
         self.card_info = tk.StringVar(value="UID, тип и результат проверки появятся здесь.")
+        self.operator_instruction = tk.StringVar(value="")
+        self.operation_progress = tk.StringVar(value="")
         self.hardware_info = tk.StringVar(value="")
         self.adapter_info = tk.StringVar(value="")
         self.status = tk.StringVar(value="Проверяем считыватель…")
@@ -89,6 +98,8 @@ class Window:
         self.statistics = tk.StringVar()
         self._layout()
         self._stats()
+        if self.production:
+            self._set_issuance_state(IssuanceState.NO_DEVICE)
         self._start("connect", service.reader.connect)
         root.after(50, self._receive)
         root.after(1100, self._poll)
@@ -186,35 +197,58 @@ class Window:
             if self.service.ledger is not None:
                 ttk.Button(connection_row, text="История", command=self._history).pack(side="right", padx=8)
 
-        card_panel = tk.Frame(body, bg=PANEL, padx=16, pady=7)
+        card_panel = tk.Frame(body, bg=PANEL, padx=16, pady=9)
         card_panel.pack(fill="x", pady=(4, 3))
-        tk.Label(card_panel, textvariable=self.card_title, bg=PANEL, fg=INK,
-                 font=(UI_FONT, 17, "bold"), anchor="w").pack(fill="x")
-        tk.Label(card_panel, textvariable=self.card_info, bg=PANEL, fg=MUTED, anchor="w",
+        if self.production:
+            self.state_line = tk.Frame(card_panel, bg="#66717b", width=4)
+            self.state_line.pack(side="left", fill="y", padx=(0, 12))
+            card_content = tk.Frame(card_panel, bg=PANEL)
+            card_content.pack(side="left", fill="x", expand=True)
+            title_row = tk.Frame(card_content, bg=PANEL)
+            title_row.pack(fill="x")
+            self.state_icon = tk.Label(title_row, text="○", bg=PANEL, fg=MUTED,
+                                       font=(UI_FONT, 19, "bold"), width=2, anchor="w")
+            self.state_icon.pack(side="left")
+        else:
+            card_content = card_panel
+            title_row = card_content
+        self.card_title_label = tk.Label(title_row, textvariable=self.card_title, bg=PANEL, fg=INK,
+                                         font=(UI_FONT, 17, "bold"), anchor="w")
+        self.card_title_label.pack(side="left" if self.production else "top", fill="x", expand=True)
+        tk.Label(card_content, textvariable=self.card_info, bg=PANEL, fg=MUTED, anchor="w",
                  font=(UI_FONT, 11), justify="left", wraplength=1020).pack(fill="x", pady=(4, 0))
         if self.production:
-            tk.Label(card_panel, textvariable=self.hardware_info, bg=PANEL, fg=MUTED,
-                     font=(UI_FONT, 10), anchor="w", justify="left",
-                     wraplength=1020).pack(fill="x", pady=(3, 0))
-            tk.Label(card_panel, textvariable=self.adapter_info, bg=PANEL, fg=MUTED,
+            self.operator_instruction_label = tk.Label(
+                card_content, textvariable=self.operator_instruction, bg=PANEL, fg=INK,
+                font=(UI_FONT, 10, "bold"), anchor="w", justify="left", wraplength=1000)
+            self.operator_instruction_label.pack(fill="x", pady=(4, 0))
+            self.operation_progress_label = tk.Label(
+                card_content, textvariable=self.operation_progress, bg=PANEL, fg=MUTED,
+                font=(UI_FONT, 10), anchor="w", justify="left", wraplength=1000)
+            self.operation_progress_label.pack(fill="x", pady=(3, 0))
+            self.hardware_info_label = tk.Label(
+                card_content, textvariable=self.hardware_info, bg=PANEL, fg=MUTED,
+                font=(UI_FONT, 10), anchor="w", justify="left", wraplength=1020)
+            self.hardware_info_label.pack(fill="x", pady=(3, 0))
+            tk.Label(card_content, textvariable=self.adapter_info, bg=PANEL, fg=MUTED,
                      font=(UI_FONT, 10), anchor="w", justify="left",
                      wraplength=1020).pack(fill="x", pady=(3, 0))
             self.diagnostic_stats = tk.StringVar(master=self.root, value="")
             self.diagnostic_notice = tk.StringVar(master=self.root, value="")
-            tk.Label(card_panel, textvariable=self.diagnostic_stats, bg=PANEL, fg=MUTED,
+            tk.Label(card_content, textvariable=self.diagnostic_stats, bg=PANEL, fg=MUTED,
                      font=(UI_FONT, 10), anchor="w", justify="left",
                      wraplength=1020).pack(fill="x", pady=(3, 0))
             self.diagnostic_notice_label = tk.Label(
-                card_panel, textvariable=self.diagnostic_notice, bg=PANEL, fg=INK,
+                card_content, textvariable=self.diagnostic_notice, bg=PANEL, fg=INK,
                 font=(UI_FONT, 10, "bold"), anchor="w", justify="left", wraplength=1020)
             self.diagnostic_notice_label.pack(fill="x", pady=(4, 0))
 
         if self.production:
-            self.workflow_panel = tk.Frame(body, bg=PANEL, padx=28, pady=18)
+            self.workflow_panel = tk.Frame(body, bg=PANEL, padx=28, pady=10)
             self.workflow_panel.pack(fill="both", expand=True, pady=(0, 8))
             trial = bool(self.production.trial_uid)
             tk.Label(self.workflow_panel, text="Испытание одной карты" if trial else "Массовая выдача", bg=PANEL, fg=INK,
-                     font=(UI_FONT, 18, "bold"), anchor="w").pack(fill="x", pady=(0, 12))
+                     font=(UI_FONT, 18, "bold"), anchor="w").pack(fill="x", pady=(0, 6))
             steps = ("1   Уберите карту со считывателя и нажмите «Начать выдачу»",
                      "2   Дождитесь надписи «Приложите ключ» и приложите карту 5E70303D",
                      "3   Дождитесь проверки всех секторов и отчёта; затем уберите карту") if trial else (
@@ -223,8 +257,10 @@ class Window:
                      "3   После надписи «Ключ готов» уберите ключ и дождитесь следующего")
             for step in steps:
                 tk.Label(self.workflow_panel, text=step, bg=PANEL, fg=INK,
-                         font=(UI_FONT, 12), anchor="w").pack(fill="x", pady=5)
-            self.diagnostic_area = ttk.Frame(body)
+                         font=(UI_FONT, 12), anchor="w").pack(fill="x", pady=2)
+            # The detail tables scroll; keep the action buttons visible on 700px displays.
+            self.diagnostic_area = ttk.Frame(body, height=140)
+            self.diagnostic_area.pack_propagate(False)
             report_parent = self.diagnostic_area
         else:
             report_parent = ttk.Frame(body)
@@ -344,6 +380,8 @@ class Window:
             self.production_start.pack(side="left", padx=7)
             self.production_stop = ttk.Button(actions, text="Остановить после текущей карты",
                                               command=self._stop_issuance)
+            self.production_stop_now = ttk.Button(actions, text="Остановить выдачу",
+                                                  command=self._stop_issuance_now)
             self.admin_button = ttk.Button(actions, text="Настройка выпуска…", command=self._admin)
             self.admin_button.pack(side="right")
         else:
@@ -367,7 +405,28 @@ class Window:
             self.remove.pack(side="left", padx=7)
 
     def _stats(self) -> None:
-        self.statistics.set(f"Успешно {self.successes}   Ошибки {self.failures}   Стоп {self.stopped}")
+        if self.production:
+            self.statistics.set(
+                f"Выдано {self.successes}   Уже выдано {self.already_issued}   "
+                f"Отклонено {self.rejected}   Ошибки {self.failures}")
+        else:
+            self.statistics.set(f"Успешно {self.successes}   Ошибки {self.failures}   Стоп {self.stopped}")
+
+    def _set_issuance_state(self, state: IssuanceState, *, uid: str | None = None,
+                            detail: str = "", media: str | None = None) -> None:
+        if not self.production:
+            return
+        view = issuance_view(state)
+        self.issuance_state = state
+        self.state_line.configure(bg=view.color)
+        self.state_icon.configure(text=view.icon, fg=view.color)
+        self.card_title_label.configure(fg=view.color)
+        self.card_title.set(view.title)
+        identity = " · ".join(part for part in (f"UID {uid}" if uid else "", media or self.current_media)
+                              if part)
+        self.card_info.set("\n".join(part for part in (identity, detail) if part))
+        self.operator_instruction.set(view.instruction)
+        self.status.set(detail or view.instruction)
 
     def _buttons(self) -> None:
         busy = self.active is not None
@@ -409,13 +468,15 @@ class Window:
                         else (can_issue and report is not None and not report.matches(False)
                               and not report.mixed_lock and not (report.recovery and report.recovery.lock)),
             self.lock: not self.production and can_issue and report is not None and not report.matches(True),
-            self.stop: self.active in {"scan", "diagnostic", "issue", "lock", "production_issue"} and not self.cancel.is_set(),
+            self.stop: self.active in {"scan", "diagnostic", "issue", "lock"} and not self.cancel.is_set(),
         }
         if self.production:
             enabled[self.production_start] = (not busy and self.connected and self.allow_write and
                                               not self.issuing and not missing)
-            enabled[self.production_stop] = (self.issuing and not self.stop_after_current and
-                                             not self.production.trial_uid)
+            enabled[self.production_stop] = (self.issuing and self.active == "production_issue" and
+                                             not self.stop_after_current and not self.production.trial_uid)
+            enabled[self.production_stop_now] = (self.issuing and not busy and
+                                                 not self.stop_after_current)
             enabled[self.admin_button] = first_issue_root() is None
             enabled[self.export_diag] = self.diagnostic_report is not None and not busy
             if self.connected and self.reconnect.winfo_manager():
@@ -425,16 +486,21 @@ class Window:
             if self.config_path is not None:
                 self.service_menu.entryconfigure(0, state="disabled" if busy or self.issuing else "normal")
                 self.service_menu.entryconfigure(1, state="disabled" if busy or self.connected else "normal")
-            if self.active in {"scan", "diagnostic", "production_issue"} and not self.cancel.is_set():
+            if self.active in {"scan", "diagnostic"} and not self.cancel.is_set():
                 if not self.stop.winfo_manager():
                     self.stop.pack(side="left", padx=7)
             elif self.stop.winfo_manager():
                 self.stop.pack_forget()
-            if self.issuing and not self.stop_after_current and not self.production.trial_uid:
+            if self.issuing and self.active == "production_issue" and not self.stop_after_current and not self.production.trial_uid:
                 if not self.production_stop.winfo_manager():
                     self.production_stop.pack(side="left", padx=7)
             elif self.production_stop.winfo_manager():
                 self.production_stop.pack_forget()
+            if self.issuing and not busy and not self.stop_after_current:
+                if not self.production_stop_now.winfo_manager():
+                    self.production_stop_now.pack(side="left", padx=7)
+            elif self.production_stop_now.winfo_manager():
+                self.production_stop_now.pack_forget()
         if self.config_path is not None and not self.demo:
             enabled[self.choose_client] = not busy and not self.connected
             enabled[self.choose_port] = not busy
@@ -492,6 +558,9 @@ class Window:
                 self.connected = True
                 self.connection.set(payload)
                 LOG.info("%s | Подключено: %s", self.service.mode, payload)
+                if self.production and not self.issuing:
+                    self._set_issuance_state(IssuanceState.READY,
+                                             detail="Считыватель подключён. Можно начать выдачу.")
                 self.status.set("Снимите предыдущую карту. Ожидаем пустой считыватель."
                                 if self.service.waiting_for_removal else
                                 "Нажмите «Начать выдачу»." if self.production else
@@ -510,21 +579,25 @@ class Window:
                     self.issuing = False
                     self.stop_after_current = True
                     self.await_removal = True
-                    self.card_title.set("Ключ не готов")
-                    self.card_info.set("Не удалось собрать полный отчёт проверки 16 секторов. Отложите карту.")
-                    self.status.set("Результат выпуска требует проверки администратором.")
+                    self._set_issuance_state(
+                        IssuanceState.ERROR, uid=self.seen.uid if self.seen else None,
+                        detail="Не удалось собрать полный отчёт проверки 16 секторов. Отложите карту.")
                     self._buttons()
                     continue
                 if self.single_issue:
                     self.stop_after_current = True
-                self.successes += 1
+                if payload.uid not in self.success_uids:
+                    self.success_uids.add(payload.uid)
+                    self.successes += 1
                 self._stats()
                 self.await_removal = True
                 self.seen = Card(payload.uid, "", "")
                 self._show_diagnostic(issued_report)
                 self._show_diagnostic_details()
-                self.card_title.set("Ключ готов")
-                self.card_info.set(f"UID {payload.uid} · {PROFILE_NAMES.get(payload.profile, payload.profile)}")
+                self._set_issuance_state(
+                    IssuanceState.SUCCESS, uid=payload.uid,
+                    media=PROFILE_NAMES.get(payload.profile, payload.profile),
+                    detail="Все 16 секторов проверены; повторно прикладывать эту карту не нужно.")
                 denied = sum(len(proof.denied_data_blocks) for proof in payload.sectors)
                 self.diagnostic_stats.set(
                     f"Результат выпуска · 16 секторов · Key A/B: 32 проверки · "
@@ -547,8 +620,34 @@ class Window:
                                      "обходной аппаратный доступ и слабее защищён от клонирования.")
                 self.hardware_info.set(verification)
                 self.adapter_info.set("")
-                self.status.set("Все 16 секторов проверены. Снимите карту.")
+                self.operation_progress.set("Запись завершена: 16/16 секторов проверены.")
                 self.progress.configure(value=16, maximum=16)
+            elif action == "verify_issued":
+                self._show_diagnostic(payload.report)
+                self._show_diagnostic_details()
+                self.await_removal = True
+                self.seen = Card(payload.report.uid or (self.seen.uid if self.seen else ""), "", "")
+                if payload.ready:
+                    if self.seen.uid not in self.already_seen_uids:
+                        self.already_seen_uids.add(self.seen.uid)
+                        self.already_issued += 1
+                    self._set_issuance_state(
+                        IssuanceState.ALREADY_ISSUED, uid=self.seen.uid,
+                        media=PROFILE_NAMES.get(payload.profile, payload.profile), detail=payload.reason)
+                else:
+                    if self.seen.uid not in self.rejected_uids:
+                        self.rejected_uids.add(self.seen.uid)
+                        self.rejected += 1
+                    self._set_issuance_state(
+                        IssuanceState.WARNING, uid=self.seen.uid,
+                        media=PROFILE_NAMES.get(payload.profile, payload.profile),
+                        detail="Карта с известным UID отличается от записи выдачи: " + payload.reason)
+                if self.single_issue:
+                    self.stop_after_current = True
+                self.operation_progress.set(
+                    f"Повторная проверка завершена: {len(payload.report.sectors)}/16 секторов; "
+                    f"Key A/B {payload.report.verified_a + payload.report.verified_b}/32.")
+                self._stats()
             elif action == "diagnostic":
                 self._show_diagnostic(payload)
                 if self.production and self.production.reader.port is None:
@@ -592,23 +691,21 @@ class Window:
             self.root.after(50, self._receive)
 
     def _production_progress(self, sector: int, phase: str, message: str) -> None:
-        stages = {
-            "IDENTIFYING": "Определяем тип карты",
-            "PREFLIGHT": "Проверяем исходное состояние",
-            "RECHECK": "Повторно проверяем карту перед записью",
-            "RECOVERY": "Проверяем и восстанавливаем незавершённую Magic-карту",
-            "RESERVING": "Готовим индивидуальные ключи",
-            "PREPARING": "Подготавливаем данные",
-            "CHECKING_DATA": "Подтверждаем данные перед защитой",
-            "VERIFYING": "Записываем ключи и проверяем защиту",
-            "FINALIZING": "Завершаем выпуск",
-        }
         uid = self.seen.uid if self.seen else "—"
-        self.card_title.set(f"{stages.get(phase, 'Подготавливаем ключ')} · UID {uid}")
-        self.card_info.set(message)
-        self.hardware_info.set("Не убирайте ключ, пока не появится надпись «Ключ готов».")
+        if phase == "IDENTIFIED":
+            self.current_media = message.removeprefix("Тип носителя: ")
+        state = (IssuanceState.DETECTING if phase in {"IDENTIFYING", "IDENTIFIED"} else
+                 IssuanceState.PREFLIGHT if phase in {"PREFLIGHT", "RECHECK", "RESERVING", "CHECKING_DATA"} else
+                 IssuanceState.WRITING if phase in {"PREPARING", "VERIFYING", "RECOVERY"} else
+                 IssuanceState.VERIFYING)
+        if phase == "SECTOR_VERIFIED":
+            self.completed_sectors = max(self.completed_sectors, sector)
+        self._set_issuance_state(state, uid=uid, media=self.current_media, detail=message)
+        self.operation_progress.set(
+            f"Этап: {issuance_view(state).title} · сектор {min(sector + (0 if phase == 'SECTOR_VERIFIED' else 1), 16)}/16"
+            f" · завершено {self.completed_sectors}/16")
+        self.hardware_info.set("Не убирайте ключ до итогового подтверждения.")
         self.adapter_info.set("")
-        self.status.set(message)
         self.progress.configure(value=sector, maximum=16)
 
     def _show_report(self, report: Report) -> None:
@@ -635,6 +732,15 @@ class Window:
 
     def _show_diagnostic(self, report: DiagnosticReport) -> None:
         self.diagnostic_report = report
+        if self.production:
+            self.issuance_state = IssuanceState.DETECTING
+            self.state_line.configure(bg="#236082")
+            self.state_icon.configure(text="◉", fg="#236082")
+            self.card_title_label.configure(fg="#236082")
+            self.operator_instruction.set(
+                "Не убирайте карту до завершения диагностики." if report.state in
+                {"DETECTING", "IDENTIFIED", "READING_SECTORS"} else
+                "Выберите сектор для просмотра фактических результатов.")
         self.adapter_info.set(report.adapter.summary() if report.adapter else "")
         title = ("ИДЁТ ДИАГНОСТИКА — НЕ УБИРАЙТЕ КАРТУ" if report.state in
                  {"DETECTING", "IDENTIFIED", "READING_SECTORS"} else
@@ -796,6 +902,10 @@ class Window:
             self._show_workflow()
 
     def _show_workflow(self) -> None:
+        if not self.operator_instruction_label.winfo_manager():
+            self.operator_instruction_label.pack(before=self.hardware_info_label, fill="x", pady=(4, 0))
+        if not self.operation_progress_label.winfo_manager():
+            self.operation_progress_label.pack(before=self.hardware_info_label, fill="x", pady=(3, 0))
         if self.diagnostic_area.winfo_manager():
             self.diagnostic_area.pack_forget()
         if not self.workflow_panel.winfo_manager():
@@ -806,6 +916,8 @@ class Window:
         self.diagnostic_summary_label.pack_forget()
 
     def _show_diagnostic_details(self) -> None:
+        self.operator_instruction_label.pack_forget()
+        self.operation_progress_label.pack_forget()
         if self.workflow_panel.winfo_manager():
             self.workflow_panel.pack_forget()
         if not self.diagnostic_area.winfo_manager():
@@ -894,6 +1006,19 @@ class Window:
     def _error(self, action: str | None, exc: IssuerError) -> None:
         uid = self.report.card.uid if self.report else (self.seen.uid if self.seen else "—")
         LOG.warning("%s | UID %s | %s | %s", self.service.mode, uid, action, exc)
+        if action == "production_issue" and isinstance(exc, AlreadyIssued) and self.production and self.seen:
+            card = self.seen
+            self.production.reader.allow_write = False
+            self._set_issuance_state(IssuanceState.VERIFYING, uid=card.uid,
+                                     detail="Карта найдена в истории. Проверяем её без повторной записи.")
+            self._start("verify_issued", lambda: self.production.verify_issued(card))
+            return
+        card_status = None
+        if action == "production_issue" and self.production:
+            try:
+                card_status = self.production.store.card_status(uid)
+            except IssuerError:
+                card_status = "UNKNOWN"
         if isinstance(exc, ConnectionFailure) or (action == "presence" and not self.production):
             self.connected = False
             self.connection.set("Связь не подтверждена")
@@ -901,15 +1026,22 @@ class Window:
                 self.issuing = False
                 self.await_removal = False
                 self.empty_polls = 0
-                self.card_title.set("Связь с Proxmark3 прервана")
-                self.card_info.set("Повторно подключите считыватель и запустите выдачу заново.")
+                self._set_issuance_state(IssuanceState.NO_DEVICE, uid=uid,
+                                         detail=str(exc))
             if not self.retry_pending and not self.closing:
                 self.retry_pending = True
                 self.root.after(3000, self._retry_connection)
         if isinstance(exc, Cancelled):
             self.stopped += 1
-        elif action in {"scan", "issue", "lock", "production_issue"} and not isinstance(exc, AlreadyIssued):
+        elif action in {"scan", "issue", "lock", "verify_issued"}:
             self.failures += 1
+        elif action == "production_issue":
+            if card_status is None and not isinstance(exc, (RecoveryRequired, ConnectionFailure)):
+                if uid not in self.rejected_uids:
+                    self.rejected_uids.add(uid)
+                    self.rejected += 1
+            else:
+                self.failures += 1
         self._stats()
         if action in {"scan", "issue", "lock"} or (action == "presence" and not self.production):
             self.paused_for_card = True
@@ -923,22 +1055,24 @@ class Window:
         if action == "presence" and self.production and not isinstance(exc, ConnectionFailure):
             self.empty_polls = 0
             self.await_removal = self.issuing
-            self.card_title.set("Считывание карты не подтверждено")
-            self.card_info.set("Уберите ключ с антенны. Дождитесь пустого считывателя и приложите один ключ снова.")
-            self.status.set("Ответ считывателя неполный. Ожидаем повторного приложения карты.")
-        if action == "production_issue":
+            self._set_issuance_state(IssuanceState.WARNING, uid=uid,
+                                     detail=f"Не удалось подтвердить карту: {exc}")
+        if action == "production_issue" and not isinstance(exc, ConnectionFailure):
             if self.single_issue:
                 self.stop_after_current = True
                 self.issuing = False
             self.await_removal = True
-            self.card_title.set("Ключ не готов")
-            self.card_info.set(f"UID {self.seen.uid if self.seen else '—'} · выпуск не завершён")
-            if self.production and self.seen and self.production.store.card_status(self.seen.uid) in {"PENDING", "PARTIAL"}:
+            state = IssuanceState.WARNING if card_status is None else IssuanceState.ERROR
+            self._set_issuance_state(state, uid=uid, detail=str(exc))
+            if card_status in {"PENDING", "PARTIAL"}:
                 self.issuing = False
                 self.status.set(str(exc) + " Выдача остановлена; передайте карту администратору.")
             elif isinstance(exc, RecoveryRequired):
                 self.issuing = False
                 self.status.set(str(exc) + " Выдача остановлена; передайте карту администратору.")
+        elif action == "verify_issued" and not isinstance(exc, ConnectionFailure):
+            self.await_removal = True
+            self._set_issuance_state(IssuanceState.ERROR, uid=uid, detail=str(exc))
         if isinstance(exc, MultipleDevices) and action == "connect":
             selected = simpledialog.askstring("Выбор Proxmark3",
                                              "Найдены устройства: " + ", ".join(exc.ports) +
@@ -1002,8 +1136,8 @@ class Window:
         self.status.set("Определяем носитель…")
         if self.production:
             self._show_diagnostic_details()
-            self.card_title.set("ИДЁТ ДИАГНОСТИКА — НЕ УБИРАЙТЕ КАРТУ")
-            self.card_info.set("Определяем UID, протокол и доступную память…")
+            self._set_issuance_state(IssuanceState.DETECTING,
+                                     detail="Диагностика: определяем UID, протокол и доступную память.")
             engine = DiagnosticEngine(
                 self.production.reader, self.service.settings, self.production.store,
                 progress=lambda report, title: self.events.put(("diagnostic_progress", (report, title))),
@@ -1068,19 +1202,29 @@ class Window:
         self.await_removal = True  # A proven empty field is required before the first card.
         self.empty_polls = 0
         self.seen = None
-        self.card_title.set("Проверяем пустой считыватель")
-        self.card_info.set("Если ключ уже лежит на антенне, снимите его. После подтверждения пустого поля приложите ключ снова.")
-        self.status.set("Выдача запущена. Проверяем, что считыватель пуст…")
+        self.current_media = ""
+        self.completed_sectors = 0
+        self.operation_progress.set("")
+        self._set_issuance_state(IssuanceState.REMOVE,
+                                 detail="Выдача запущена. Сначала подтверждаем пустой считыватель.")
         self._buttons()
 
     def _stop_issuance(self) -> None:
+        if self.active == "production_issue":
+            self.stop_after_current = True
+            self.status.set("Завершаем запись и проверку текущей карты, затем остановим выдачу.")
+            self._buttons()
+            return
+        self._stop_issuance_now()
+
+    def _stop_issuance_now(self) -> None:
+        if self.active == "production_issue":
+            self._stop_issuance()
+            return
         self.stop_after_current = True
-        if self.active != "production_issue":
-            self.issuing = False
-            self.await_removal = False
-            self.status.set("Выдача остановлена.")
-        else:
-            self.status.set("Завершаем текущую карту, затем остановим выдачу.")
+        self.issuing = False
+        self.await_removal = False
+        self._set_issuance_state(IssuanceState.STOPPED)
         self._buttons()
 
     def _production_presence(self, card: Card | None) -> None:
@@ -1092,32 +1236,44 @@ class Window:
                 self.hardware_info.set("")
                 if self.stop_after_current:
                     self.issuing = False
-                    self.status.set("Выдача остановлена.")
+                    self._set_issuance_state(IssuanceState.STOPPED)
                 elif self.issuing:
-                    self.card_title.set("Приложите ключ")
-                    self.card_info.set("Считыватель пуст. Приложите один ключ и дождитесь результата.")
-                    self.status.set("Выдача запущена. Ожидаем ключ…")
+                    self.current_media = ""
+                    self.operation_progress.set("")
+                    self._set_issuance_state(IssuanceState.WAITING,
+                                             detail="Считыватель пуст. Ожидаем один ключ.")
             self._buttons()
             return
         self.empty_polls = 0
         if self.await_removal:
-            if self.card_title.get() not in ("Ключ готов", "Ключ не готов"):
-                self.card_title.set("Уберите ключ со считывателя")
-                self.card_info.set(f"На антенне UID {card.uid}. После снятия дождитесь подсказки «Приложите ключ».")
+            if self.issuance_state not in {IssuanceState.SUCCESS, IssuanceState.ALREADY_ISSUED,
+                                           IssuanceState.WARNING, IssuanceState.ERROR}:
+                self._set_issuance_state(IssuanceState.REMOVE, uid=card.uid,
+                                         detail="Карта ещё на антенне. Дождитесь пустого считывателя.")
             self.status.set("Снимите ключ и дождитесь пустого считывателя.")
             return
         if not self.issuing or not self.production or not self.allow_write:
             return
         if self.stop_after_current:
             self.issuing = False
-            self.status.set("Выдача остановлена.")
+            self._set_issuance_state(IssuanceState.STOPPED)
             return
         self.seen = card
-        self.card_title.set(f"Подготовка UID {card.uid}")
-        self.card_info.set("Проверяем исходное состояние всех 16 секторов.")
+        self.current_media = "MIFARE Classic 1K" if card.classic_1k else "RFID-носитель"
+        self.completed_sectors = 0
+        self._set_issuance_state(IssuanceState.DETECTING, uid=card.uid,
+                                 detail="Карта обнаружена. Определяем тип и сохранённую историю.")
         self.progress.configure(value=0, maximum=16)
-        self.production.reader.allow_write = True
-        self._start("production_issue", lambda: self._issue_and_relock(card))
+        try:
+            known_status = self.production.store.card_status(card.uid)
+        except IssuerError as exc:
+            self._error("verify_issued", exc)
+            return
+        if known_status == "ISSUED":
+            self._start("verify_issued", lambda: self.production.verify_issued(card))
+        else:
+            self.production.reader.allow_write = True
+            self._start("production_issue", lambda: self._issue_and_relock(card))
 
     def _issue_and_relock(self, card: Card):
         assert self.production is not None
@@ -1619,6 +1775,9 @@ class Window:
         self._buttons()
 
     def _stop(self) -> None:
+        if self.active == "production_issue":
+            self._stop_issuance()
+            return
         self.cancel.set()
         self.status.set("Ожидаем завершения текущей команды считывателя…")
         self._buttons()
@@ -1627,6 +1786,10 @@ class Window:
         if self.active == "confirm":
             return
         self.closing = True
+        if self.active == "production_issue":
+            self.stop_after_current = True
+            self.status.set("Завершаем запись и проверку карты перед закрытием окна…")
+            return
         self.cancel.set()
         if self.active:
             self.status.set("Завершаем текущую команду считывателя…")

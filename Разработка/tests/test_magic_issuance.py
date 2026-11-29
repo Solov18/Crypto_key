@@ -143,9 +143,30 @@ class MagicIssuanceTests(unittest.TestCase):
         self.assertEqual(diagnostic.protected_sectors, 16)
         self.assertEqual(diagnostic.sectors[13].key_a_value, "C0DE00000005")
         self.assertEqual(diagnostic.sectors[13].acl, "0870FF")
+        operations_before = len(self.ledger.recent())
+        writes_before = list(self.reader.writes)
+        checked = issuer.verify_issued(self.reader.card)
+        self.assertTrue(checked.ready, checked.reason)
+        self.assertEqual((checked.report.verified_a, checked.report.verified_b), (16, 16))
+        self.assertEqual(len(self.ledger.recent()), operations_before)
+        self.assertEqual(self.reader.writes, writes_before)
         self.reader.allow_write = True
         with self.assertRaises(AlreadyIssued):
             issuer.issue(self.reader.card)
+        self.assertEqual(len(self.ledger.recent()), operations_before)
+
+    def test_registered_uid_with_changed_trailer_is_not_ready_or_rewritten(self):
+        self._capture(self.reader.card)
+        self.issuer.issue(self.reader.card)
+        self.reader.allow_write = False
+        writes_before = list(self.reader.writes)
+        operations_before = len(self.ledger.recent())
+        self.reader.blocks[7] = "11" * 16
+        checked = self.issuer.verify_issued(self.reader.card)
+        self.assertFalse(checked.ready)
+        self.assertIn("сектор 1", checked.reason.lower())
+        self.assertEqual(self.reader.writes, writes_before)
+        self.assertEqual(len(self.ledger.recent()), operations_before)
 
     def test_unknown_content_cannot_be_captured_or_erased(self):
         self.reader.blocks[4] = "11" * 16

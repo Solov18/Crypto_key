@@ -138,6 +138,21 @@ class IssuanceRepository:
         except sqlite3.Error:
             raise IssuerError("Не удалось прочитать журнал выдачи.") from None
 
+    def confirmed_issue(self, uid: str, profile: str) -> bool:
+        """Read-only proof that SQLite contains a completed 16-sector issuance."""
+        try:
+            with closing(self._connect()) as db:
+                row = db.execute("""SELECT o.id, COUNT(s.number)
+                                    FROM operations AS o
+                                    LEFT JOIN sectors AS s ON s.operation_id=o.id
+                                        AND s.result='VERIFIED'
+                                    WHERE o.uid=? AND o.profile=? AND o.result='ISSUED'
+                                    GROUP BY o.id ORDER BY o.started_at DESC LIMIT 1""",
+                                 (uid, profile)).fetchone()
+                return bool(row and row[1] == 16)
+        except sqlite3.Error:
+            raise IssuerError("Историю выданной карты не удалось прочитать из SQLite.") from None
+
     def export_csv(self, path: Path) -> None:
         rows = self.recent(1000)
         with path.open("w", newline="", encoding="utf-8-sig") as stream:

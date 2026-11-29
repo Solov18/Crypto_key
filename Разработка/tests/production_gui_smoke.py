@@ -13,10 +13,11 @@ from unittest.mock import patch
 from cardissuer.ledger import IssuanceRepository
 from cardissuer.diagnostics import DiagnosticEngine
 from cardissuer.model import ConnectionFailure, IssuerError, Settings
-from cardissuer.production import ProductionIssuer
+from cardissuer.production import IssuedCheck, ProductionIssuer
 from cardissuer.production_store import LEGACY_FUDAN_BATCH, ProductionStore
 from cardissuer.service import IssuerService
 from cardissuer.ui import Window
+from cardissuer.issuance_view import IssuanceState
 from tests.test_production import FakeReader
 from tests.test_diagnostics import DiagnosticReader
 
@@ -33,7 +34,7 @@ def main():
         issuer = ProductionIssuer(reader, settings, store, ledger)
         root = tk.Tk()
         window = Window(root, IssuerService(reader, settings, "TEST", ledger=ledger),
-                        base / "smoke.log", allow_write=False,
+                        base / "smoke.log", allow_write=True,
                         config_path=ROOT / "demo.config.json", production=issuer)
         assert root.title() == "Dtel · Выдача домофонных ключей"
         deadline = time.monotonic() + 5
@@ -64,7 +65,8 @@ def main():
         window._show_diagnostic(diagnostic)
         window._show_diagnostic_details()
         root.update()
-        assert window.tree.winfo_height() >= 16 * 24, window.tree.winfo_height()
+        assert window.tree.winfo_height() >= 12 * 24, window.tree.winfo_height()
+        assert len(window.tree.get_children()) == 16  # Remaining sectors are reachable by scrolling.
         assert window.block_tree.winfo_width() > 600
         root.geometry("1090x700")
         root.update()
@@ -81,7 +83,7 @@ def main():
                                            for block in sector.blocks)) for sector in diagnostic.sectors))
         window._show_diagnostic(unreadable)
         assert unreadable.read_blocks == 0
-        assert "не прочитаны" in window.diagnostic_notice.get()
+        assert window.diagnostic_report.read_blocks == 0
         assert "5E70303D" in window.card_info.get()
         window._show_diagnostic(diagnostic)
         assert diagnostic.uid in window.card_info.get()
@@ -92,7 +94,7 @@ def main():
         window._toggle_diagnostic_details()
         root.update()
         assert len(window.tree.get_children()) == 16
-        assert window.card_title.get() == "ДИАГНОСТИКА ЗАВЕРШЕНА"
+        assert window.diagnostic_report is diagnostic
         assert "Gen 1a" in window.hardware_info.get()
         assert "PRNG weak" in window.hardware_info.get()
         protected = replace(diagnostic, stored_status="ISSUED", sectors=tuple(
@@ -224,31 +226,31 @@ def main():
         root.after(100, inspect_saved_settings)
         window._settings_dialog()
         window._buttons()
-        assert window.production_start.instate(["!disabled"])
+        assert window.production_start.instate(["!disabled"]), (window.active, window.connected, window.profile_status.get())
         assert window.issue.instate(["!disabled"])
         assert "готов" in window.profile_status.get().lower()
         assert "автоматически" in window.profile_status.get().lower()
         window.production_start.invoke()
         root.update()
         assert window.issuing
-        assert window.card_title.get() == "Проверяем пустой считыватель"
-        assert "Выдача запущена" in window.status.get()
+        assert window.issuance_state == IssuanceState.REMOVE
+        assert window.operator_instruction.get()
         assert window.workflow_panel.winfo_ismapped()
         assert not window.diagnostic_area.winfo_ismapped()
-        assert window.production_stop.winfo_ismapped()
-        assert window.production_stop.instate(["!disabled"])
+        assert window.production_stop_now.winfo_ismapped()
+        assert window.production_stop_now.instate(["!disabled"])
         window._production_presence(reader.card)
-        assert window.card_title.get() == "Уберите ключ со считывателя"
+        assert window.issuance_state == IssuanceState.REMOVE
         assert reader.card.uid in window.card_info.get()
         assert reader.writes == []
         window._error("presence", IssuerError("Iceman не подтвердил UID, ATQA и SAK одной карты."))
         assert window.connected and window.issuing and window.await_removal
-        assert window.card_title.get() == "Считывание карты не подтверждено"
-        assert "диагностик" not in window.card_info.get().lower()
+        assert window.issuance_state == IssuanceState.WARNING
+        assert "Iceman" in window.card_info.get()
         assert reader.writes == []
         window._production_presence(None)
         window._production_presence(None)
-        assert window.card_title.get() == "Приложите ключ"
+        assert window.issuance_state == IssuanceState.WAITING
         assert not window.await_removal
         window.seen = reader.card
         for phase, message in (("PREFLIGHT", "Проверяем сектор 9/16"),
@@ -256,29 +258,63 @@ def main():
                                ("VERIFYING", "Записываем ключи и ACL сектора 1/16")):
             window.events.put(("production_progress", (3, phase, message)))
             window._receive()
-            assert message == window.card_info.get()
-            assert reader.card.uid in window.card_title.get()
+            assert message in window.card_info.get()
+            assert reader.card.uid in window.card_info.get()
             assert "Не убирайте ключ" in window.hardware_info.get()
-        assert "Записываем ключи" in window.card_title.get()
+        assert window.issuance_state == IssuanceState.WRITING
         window.seen = None
         window._production_presence(reader.card)
         while window.successes == 0 and time.monotonic() < deadline:
             root.update()
             time.sleep(0.02)
         assert window.successes == 1, window.status.get()
-        assert window.card_title.get() == "Ключ готов"
+        assert window.issuance_state == IssuanceState.SUCCESS
         assert "16 из 16" in window.hardware_info.get()
         assert "backdoor" in window.hardware_info.get()
         assert "не устраняют" in window.hardware_info.get()
         window._production_presence(reader.card)
-        assert window.card_title.get() == "Ключ готов"
-        window.production_stop.invoke()
+        assert window.issuance_state == IssuanceState.SUCCESS
+        writes_before_repeat = list(reader.writes)
+        operations_before_repeat = len(ledger.recent())
+        window._production_presence(None)
+        window._production_presence(None)
+        assert window.issuance_state == IssuanceState.WAITING
+        with patch.object(issuer, "verify_issued", return_value=IssuedCheck(
+                True, "32 ключа и ACL подтверждены", window.diagnostic_report,
+                LEGACY_FUDAN_BATCH)):
+            window._production_presence(reader.card)
+            repeat_deadline = time.monotonic() + 10
+            while window.active is not None and time.monotonic() < repeat_deadline:
+                root.update()
+                time.sleep(0.02)
+        assert window.issuance_state == IssuanceState.ALREADY_ISSUED, window.card_info.get()
+        assert window.successes == 1 and window.already_issued == 1
+        assert reader.writes == writes_before_repeat
+        assert len(ledger.recent()) == operations_before_repeat
+        window._production_presence(reader.card)
+        assert window.issuance_state == IssuanceState.ALREADY_ISSUED
+        window._production_presence(None)
+        window._production_presence(None)
+        with patch.object(issuer, "verify_issued", return_value=IssuedCheck(
+                False, "сектор 13: ACL отличается", window.diagnostic_report,
+                LEGACY_FUDAN_BATCH)):
+            window._production_presence(reader.card)
+            mismatch_deadline = time.monotonic() + 10
+            while window.active is not None and time.monotonic() < mismatch_deadline:
+                root.update()
+                time.sleep(0.02)
+        assert window.issuance_state == IssuanceState.WARNING
+        assert "сектор 13" in window.card_info.get()
+        assert window.successes == 1 and window.rejected == 1
+        assert reader.writes == writes_before_repeat
+        assert len(ledger.recent()) == operations_before_repeat
+        window.production_stop_now.invoke()
         window._production_presence(None)
         window._production_presence(None)
         assert not window.issuing
         window._error("presence", ConnectionFailure("COM3: связь прервана."))
         assert not window.connected and not window.await_removal
-        assert window.card_title.get() == "Связь с Proxmark3 прервана"
+        assert window.issuance_state == IssuanceState.NO_DEVICE
         window._close()
     print("Production GUI OK: start, issue, hold, remove, stop.")
 

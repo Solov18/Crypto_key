@@ -32,6 +32,14 @@ class IssueResult:
 
 
 @dataclass(frozen=True)
+class IssuedCheck:
+    ready: bool
+    reason: str
+    report: "DiagnosticReport"
+    profile: str
+
+
+@dataclass(frozen=True)
 class IssueSectorProof:
     number: int
     key_a: str
@@ -291,6 +299,57 @@ class ProductionIssuer:
         return IssueResult(card.uid, MAGIC_GEN1A_TEST, identity.fingerprint, True,
                            "MAGIC_GEN1A", tuple(proofs), block0_data)
 
+    def verify_issued(self, card: Card) -> IssuedCheck:
+        """Read-only check of a registered card against DPAPI and SQLite evidence."""
+        from .diagnostics import DiagnosticEngine
+
+        state = self.store.snapshot()
+        saved = state.get("cards", {}).get(card.uid)
+        if not saved or saved.get("status") != "ISSUED":
+            raise IssuerError("Для UID нет завершённой выдачи в защищённом хранилище.")
+        profile = saved.get("profile", "")
+        stored = self.store.card_keys(card.uid)
+        if stored is None or stored[0] != "ISSUED":
+            raise IssuerError("Сохранённые ключи выданной карты недоступны.")
+        if len(stored[1]) != 16:
+            raise IssuerError("В защищённом хранилище нет всех 32 ключей выданной карты.")
+        ledger_ok = self.ledger.confirmed_issue(card.uid, profile)
+        engine = DiagnosticEngine(
+            self.reader, self.settings, self.store,
+            progress=lambda report, message: self.progress(
+                len(report.sectors), "VERIFY_ISSUED", message), stop=self.stop)
+        report = engine.run()
+        differences = []
+        if not ledger_ok:
+            differences.append("SQLite: завершённая выдача и 16 проверенных секторов не найдены")
+        if report.uid != card.uid:
+            differences.append("UID при повторной проверке не совпал")
+        if report.state != "COMPLETED" or report.errors:
+            differences.append("диагностика не завершилась: " + (report.reason or "; ".join(report.errors)))
+        if len(report.sectors) != 16:
+            differences.append(f"проверено секторов {len(report.sectors)}/16")
+        for sector in report.sectors:
+            expected_a, expected_b = stored[1][sector.number]
+            if sector.key_a_value != expected_a or sector.key_b_value != expected_b:
+                differences.append(f"сектор {sector.number}: проверены не сохранённые Key A/B")
+            for kind, status in (("A", sector.key_a), ("B", sector.key_b)):
+                if status != "Успешная аутентификация":
+                    differences.append(f"сектор {sector.number}: Key {kind} — {status}")
+            if sector.acl != "0870FF" or sector.gpb != "69":
+                differences.append(f"сектор {sector.number}: ACL/GPB отличаются от профиля")
+            for block in sector.blocks[:-1]:
+                if block.number != 0 and not block.access.startswith("Чтение запрещено ACL"):
+                    differences.append(f"блок {block.number}: запрет обычного чтения не подтверждён")
+        if profile == MAGIC_GEN1A_TEST and report.initial_state != "Ранее выдана Card Issuer; состояние подтверждено":
+            differences.append("аппаратный снимок Magic: " + report.initial_state_reason)
+        if differences:
+            return IssuedCheck(False, "; ".join(differences), report, profile)
+        reason = ("Все 16 секторов, 32 ключа, ACL/GPB, блоки и UID совпали с записью выдачи."
+                  if profile == MAGIC_GEN1A_TEST else
+                  "Все 16 секторов, 32 ключа, ACL/GPB и запрет обычного чтения подтверждены; "
+                  "содержимое закрытых блоков повторно не читается.")
+        return IssuedCheck(True, reason, report, profile)
+
     def issue(self, card: Card) -> IssueResult:
         if self.trial_uid:
             trial = self.store.snapshot().get("trial") or {}
@@ -302,6 +361,8 @@ class ProductionIssuer:
         if missing:
             raise IssuerError(" ".join(missing))
         state = self.store.snapshot()
+        if self.store.card_status(card.uid) == "ISSUED":
+            raise AlreadyIssued("Ключ уже зарегистрирован; повторная запись не выполняется.")
         if self.reader.port is None or not self.reader.allow_write:
             raise IssuerError("Proxmark3 не подключён в разрешённом режиме записи.")
         initial_sl1 = (state["magic_test"]["sl1"] if self.trial_uid else state["sl1"])
@@ -324,6 +385,7 @@ class ProductionIssuer:
             identity = self._identity(card)
             if self.trial_uid and not isinstance(identity, MagicIdentity):
                 raise IssuerError("Тестовая сборка допускает только подтверждённую Magic Gen1a.")
+            self.progress(0, "IDENTIFIED", f"Тип носителя: {identity.fingerprint}")
             self.ledger.identity(operation, identity.fingerprint,
                                  identity.has_backdoor or identity.magic_unknown)
             profile, block0_hash = self.classify(card, identity, state)
@@ -396,6 +458,8 @@ class ProductionIssuer:
                 proofs.append(self._verify_sector(card, sector, key_a, key_b,
                                                   verify_all_data=profile == MAGIC_GEN1A_TEST))
                 self.ledger.sector(operation, sector, "VERIFIED")
+                self.progress(sector + 1, "SECTOR_VERIFIED",
+                              f"Сектор {sector + 1}/16: Key A/B, ACL и чтение данных проверены")
             self.progress(16, "VERIFYING", "Ключи и ACL всех 16 секторов проверены")
 
             self.progress(16, "FINALIZING", "Проверяем UID и сохраняем результат в журнал")
