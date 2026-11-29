@@ -33,6 +33,34 @@ def response(commands: tuple[str, ...], *, changed=False, missing=False) -> str:
     return "".join(parts)
 
 
+def write_response(commands: tuple[str, ...], *, bad_write=False,
+                   changed_uid=False, missing=False, bad_new_b=False) -> str:
+    parts = []
+    for index, command in enumerate(commands):
+        if missing and index == 1:
+            continue
+        body = UID
+        if command.startswith("hf mf wrbl"):
+            block = int(command.split("--blk ")[1].split()[0])
+            data = command.split("-d ")[1].split()[0]
+            body = (f"[=] Writing block no {block}, key type:A - FFFFFFFFFFFF\n"
+                    f"[=] data: {data}\n" +
+                    ("[-] Write failed\n" if bad_write else "[+] Write ( ok )\n"))
+        elif command.startswith("hf mf rdbl"):
+            block = int(command.split("--blk ")[1].split()[0])
+            key = command.split("-k ")[1].split()[0]
+            if key == "FFFFFFFFFFFF" or (bad_new_b and command.endswith("-b -k C0DE00000001")):
+                body = "[-] Auth error\n"
+            elif block % 4 == 3:
+                body = row(block, "00" * 6 + "0870FF69" + "00" * 6)
+            else:
+                body = "[-] Read block error\n"
+        elif changed_uid and index == 2:
+            body = UID.replace("5E 70 30 3D", "6E A1 E1 3D")
+        parts.append(f"[usb|script] pm3 --> {command}\n{body}")
+    return "".join(parts)
+
+
 class BatchReaderTests(unittest.TestCase):
     def setUp(self):
         settings = Settings.load(Path(__file__).resolve().parents[1] / "verify.config.json")
@@ -147,6 +175,85 @@ class BatchReaderTests(unittest.TestCase):
                             for kind in ("A", "B")))
         self.assertTrue(all(isinstance(result[block, "A", keys[0]], ReadDenied)
                             for block in (52, 53, 54)))
+
+    def test_one_write_batch_requires_full_sector_proof(self):
+        self.reader.allow_write = True
+        batches = []
+        def command(text):
+            commands = tuple(text.split("; "))
+            batches.append(commands)
+            return 0, write_response(commands)
+        self.reader._command = command
+        keys = ("C0DE00000006", "C0DE00000001")
+        result = self.reader.write_and_verify_profile_sector(
+            self.card, 13, keys, ("FFFFFFFFFFFF", "FFFFFFFFFFFF"))
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(sum("wrbl" in item for item in batches[0]), 1)
+        self.assertEqual(len(result), 5)
+        self.assertTrue(all(isinstance(result[55, kind, keys[index]], str)
+                            for index, kind in enumerate(("A", "B"))))
+        self.assertTrue(all(isinstance(result[55, kind, "FFFFFFFFFFFF"], AuthFailure)
+                            for kind in ("A", "B")))
+        self.assertIsInstance(result[52, "A", keys[0]], ReadDenied)
+
+    def test_one_write_batch_fails_closed_on_uncertain_reply(self):
+        self.reader.allow_write = True
+        keys = ("C0DE00000006", "C0DE00000001")
+        for option in ("bad_write", "changed_uid", "missing"):
+            with self.subTest(option=option):
+                self.reader._command = lambda text: (
+                    0, write_response(tuple(text.split("; ")), **{option: True}))
+                with self.assertRaises(IssuerError):
+                    self.reader.write_and_verify_profile_sector(
+                        self.card, 13, keys, ("FFFFFFFFFFFF", "FFFFFFFFFFFF"))
+
+    def test_one_write_batch_does_not_accept_failed_new_key(self):
+        self.reader.allow_write = True
+        self.reader._command = lambda text: (
+            0, write_response(tuple(text.split("; ")), bad_new_b=True))
+        keys = ("C0DE00000006", "C0DE00000001")
+        result = self.reader.write_and_verify_profile_sector(
+            self.card, 13, keys, ("FFFFFFFFFFFF", "FFFFFFFFFFFF"))
+        self.assertIsInstance(result[55, "B", keys[1]], AuthFailure)
+
+    def test_known_data_clear_checks_contents_before_single_write(self):
+        self.reader.allow_write = True
+        observed = []
+        old = "AA" * 16
+        def command(text):
+            observed.append(text)
+            commands = tuple(text.split("; "))
+            parts = []
+            for item in commands:
+                body = UID
+                if item.startswith("hf mf wrbl"):
+                    body = ("[=] Writing block no 4, key type:A - FFFFFFFFFFFF\n"
+                            f"[=] data: {'00' * 16}\n[+] Write ( ok )\n")
+                elif item.startswith("hf mf rdbl"):
+                    body = row(4, old if not any("wrbl" in seen for seen in observed[:-1])
+                               and "wrbl" not in text else "00" * 16)
+                parts.append(f"[usb|script] pm3 --> {item}\n{body}")
+            return 0, "".join(parts)
+        self.reader._command = command
+        self.reader.clear_known_profile_block(self.card, 4, old, "FFFFFFFFFFFF")
+        self.assertEqual(sum("wrbl" in text for text in observed), 1)
+        self.assertEqual(len(observed), 3)  # pre-read, inspected UID, write/readback
+
+    def test_known_data_mismatch_cannot_reach_write(self):
+        self.reader.allow_write = True
+        observed = []
+        def command(text):
+            observed.append(text)
+            commands = tuple(text.split("; "))
+            parts = []
+            for item in commands:
+                body = row(4, "BB" * 16) if item.startswith("hf mf rdbl") else UID
+                parts.append(f"[usb|script] pm3 --> {item}\n{body}")
+            return 0, "".join(parts)
+        self.reader._command = command
+        with self.assertRaisesRegex(IssuerError, "содержимое изменилось"):
+            self.reader.clear_known_profile_block(self.card, 4, "AA" * 16, "FFFFFFFFFFFF")
+        self.assertFalse(any("wrbl" in text for text in observed))
 
 
 if __name__ == "__main__":

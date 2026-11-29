@@ -305,15 +305,92 @@ class ProxmarkReader:
                 re.fullmatch(r"hf mf rdbl --blk (?:[0-9]|[1-5][0-9]|6[0-3]) -[ab] -k [0-9A-F]{12}", command))
                 for command in commands):
             raise IssuerError("Пакет Iceman содержит неподдерживаемую операцию.")
+        return self._batch_replies(commands)
+
+    def _batch_replies(self, commands: tuple[str, ...]) -> tuple[str, ...]:
+        """Split one Iceman invocation, refusing missing, reordered or failed replies."""
         code, output = self._command("; ".join(commands))
         markers = list(re.finditer(r"(?m)^\[usb\|script\] pm3 --> ([^\r\n]+)\r?$", output))
         if code != 0 or len(markers) != len(commands):
-            raise IssuerError("Пакетное чтение Iceman не подтвердило все команды.")
+            raise IssuerError("Iceman не подтвердил выполнение всех команд пакета.")
         if any(match.group(1).strip() != expected for match, expected in zip(markers, commands)):
-            raise IssuerError("Пакетное чтение Iceman вернуло команды в неожиданном порядке.")
+            raise IssuerError("Iceman вернул команды пакета в неожиданном порядке.")
         return tuple(output[match.end():markers[index + 1].start()
                             if index + 1 < len(markers) else len(output)]
                      for index, match in enumerate(markers))
+
+    def write_and_verify_profile_sector(
+            self, card: Card, sector: int, keys: tuple[str, str],
+            factory_keys: tuple[str, str], *, verify_all_data: bool = False,
+    ) -> dict[tuple[int, str, str], str | IssuerError]:
+        """Exactly one Classic trailer write, followed by read-only sector proof.
+
+        A batch never contains a second write. Any uncertain response stops the
+        caller before the next sector; reserved keys remain available for audit.
+        """
+        if not self.allow_write or self.port is None or not card.classic_1k or sector not in SECTORS:
+            raise IssuerError("Пакетная запись сектора не разрешена.")
+        key_a, key_b = (hex_field(key, 12, "Новый ключ") for key in keys)
+        factory_a, factory_b = (hex_field(key, 12, "Заводской ключ") for key in factory_keys)
+        trailer = sector * 4 + 3
+        data = key_a + "0870FF69" + key_b
+        if acl_conditions("0870FF") != (7, 7, 7, 3):
+            raise IssuerError("ACL профиля не подтверждён.")
+        write = (f"hf mf wrbl --blk {trailer} -a -k {factory_a} "
+                 f"-d {data} --force")
+        blocks = tuple(block for block in range(sector * 4, trailer) if block != 0)
+        checked = blocks if verify_all_data else blocks[:1]
+        operations = ((trailer, "A", key_a), (trailer, "B", key_b),
+                      (trailer, "A", factory_a), (trailer, "B", factory_b)) + tuple(
+                          (block, "A", key_a) for block in checked)
+        commands = ("hf 14a reader", write, "hf 14a reader") + tuple(
+            f"hf mf rdbl --blk {block} -{kind.lower()} -k {key}"
+            for block, kind, key in operations) + ("hf 14a reader",)
+        replies = self._batch_replies(commands)
+        for index in (0, 2, len(replies) - 1):
+            if NEGATIVE.search(replies[index]) or parse_card(replies[index]) != card:
+                raise IssuerError(f"Сектор {sector}: UID изменился при записи или проверке.")
+        self._validate_write_reply(trailer, "A", data, 0, replies[1])
+        results: dict[tuple[int, str, str], str | IssuerError] = {}
+        for (block, kind, key), reply in zip(operations, replies[3:-1]):
+            try:
+                results[block, kind, key] = self._parse_read_block(block, kind, 0, reply)
+            except (AuthFailure, ReadDenied, IssuerError) as exc:
+                results[block, kind, key] = exc
+        return results
+
+    def clear_known_profile_block(self, card: Card, block: int,
+                                  expected: str, factory_a: str) -> None:
+        """Clear one approved old data block, with an inspected pre-read and readback."""
+        if not self.allow_write or self.port is None or not card.classic_1k or (
+                block not in range(1, 63) or block % 4 == 3):
+            raise IssuerError("Очистка блока не разрешена.")
+        expected = hex_field(expected, 32, "Исходное содержимое блока")
+        factory_a = hex_field(factory_a, 12, "Исходный Key A")
+        if expected == "00" * 16:
+            raise IssuerError("Пустой блок не требует очистки.")
+        read = f"hf mf rdbl --blk {block} -a -k {factory_a}"
+        before = self._read_batch(("hf 14a reader", read, "hf 14a reader"))
+        if any(NEGATIVE.search(before[index]) or parse_card(before[index]) != card
+               for index in (0, 2)):
+            raise IssuerError(f"Блок {block}: UID изменился перед очисткой.")
+        if self._parse_read_block(block, "A", 0, before[1]) != expected:
+            raise IssuerError(f"Блок {block}: содержимое изменилось перед очисткой.")
+        # The first batch is inspected before any write. Keep the established
+        # explicit UID gate immediately before sending the destructive command.
+        if self.identify() != card:
+            raise IssuerError(f"Блок {block}: карта сменилась перед очисткой.")
+
+        zero = "00" * 16
+        write = f"hf mf wrbl --blk {block} -a -k {factory_a} -d {zero}"
+        after = self._batch_replies(("hf 14a reader", write, "hf 14a reader",
+                                     read, "hf 14a reader"))
+        if any(NEGATIVE.search(after[index]) or parse_card(after[index]) != card
+               for index in (0, 2, 4)):
+            raise IssuerError(f"Блок {block}: UID изменился при очистке.")
+        self._validate_write_reply(block, "A", zero, 0, after[1])
+        if self._parse_read_block(block, "A", 0, after[3]) != zero:
+            raise IssuerError(f"Блок {block}: чтение не подтвердило очистку.")
 
     def read_magic_image(self, card: Card, progress=None) -> dict[int, str]:
         """Four guarded, read-only batches; every sector has UID checks on both sides."""
@@ -609,6 +686,11 @@ class ProxmarkReader:
             raise IssuerError("Запись в реальном режиме отключена или блок 0 защищён.")
         suffix = " --force" if force else ""
         code, output = self._command(f"hf mf wrbl --blk {block} -{kind.lower()} -k {key} -d {data}{suffix}")
+        self._validate_write_reply(block, kind, data, code, output)
+
+    @staticmethod
+    def _validate_write_reply(block: int, kind: KeyType, data: str,
+                              code: int, output: str) -> None:
         targets = WRITE_TARGET.findall(output)
         echoed = ["".join(value.split()).upper() for value in WRITE_DATA.findall(output)]
         if (code != 0 or NEGATIVE.search(output) or ABSENT.search(output) or AUTH_ERROR.search(output)

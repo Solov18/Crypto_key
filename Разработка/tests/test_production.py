@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from cardissuer.ledger import IssuanceRepository
 from cardissuer.model import AuthFailure, Card, IssuerError, Settings, ZERO
@@ -167,6 +170,128 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(len(result.sectors), 16)
         self.assertEqual(len(self.reader.writes), 16)
         self.assertEqual(calls, ["image"] * 3)
+
+    def test_single_write_per_sector_batch_preserves_fudan_proof(self):
+        self.reader.blocks[4] = "AA" * 16
+        self.store.set_legacy_data({4: "AA" * 16})
+        called = []
+        cleared = []
+
+        def clear(card, block, expected, factory_a):
+            self.assertEqual(card, self.reader.card)
+            self.assertEqual(self.reader.blocks[block], expected)
+            self.assertEqual(factory_a, self.settings.factory_a)
+            cleared.append(block)
+            self.reader.write_block(block, "A", factory_a, ZERO)
+            self.assertEqual(self.reader.read_block(block, "A", factory_a), ZERO)
+
+        self.reader.clear_known_profile_block = clear
+
+        def one_sector(card, sector, keys, factory_keys, *, verify_all_data=False):
+            self.assertEqual(card, self.reader.card)
+            self.assertFalse(verify_all_data)
+            called.append(sector)
+            trailer = sector * 4 + 3
+            self.reader.write_profile_trailer(
+                trailer, "A", factory_keys[0], keys[0] + "0870FF69" + keys[1])
+            requests = ((trailer, "A", keys[0]), (trailer, "B", keys[1]),
+                        (trailer, "A", factory_keys[0]),
+                        (trailer, "B", factory_keys[1]))
+            data = sector * 4 + (1 if sector == 0 else 0)
+            requests += ((data, "A", keys[0]),)
+            result = {}
+            for block, kind, key in requests:
+                try:
+                    result[block, kind, key] = self.reader.read_block(block, kind, key)
+                except IssuerError as exc:
+                    result[block, kind, key] = exc
+            return result
+
+        self.reader.write_and_verify_profile_sector = one_sector
+        result = self.issuer.issue(self.reader.card)
+        self.assertEqual(len(result.sectors), 16)
+        self.assertEqual(called, list(range(16)))
+        self.assertEqual(cleared, [4])
+        self.assertEqual(self.reader.writes, [4, *range(3, 64, 4)])
+        self.assertEqual(self.store.card_status(self.reader.card.uid), "ISSUED")
+
+    def test_failed_batched_sector_stops_before_next_write_and_keeps_keys(self):
+        self.reader.fudan = False
+        called = []
+
+        def one_sector(card, sector, keys, factory_keys, *, verify_all_data=False):
+            called.append(sector)
+            trailer = sector * 4 + 3
+            self.reader.write_profile_trailer(
+                trailer, "A", factory_keys[0], keys[0] + "0870FF69" + keys[1])
+            result = {}
+            for kind, key in (("A", keys[0]), ("B", keys[1]),
+                              ("A", factory_keys[0]), ("B", factory_keys[1])):
+                try:
+                    result[trailer, kind, key] = self.reader.read_block(trailer, kind, key)
+                except IssuerError as exc:
+                    result[trailer, kind, key] = exc
+            data = sector * 4 + (1 if sector == 0 else 0)
+            result[data, "A", keys[0]] = ReadDenied("ACL")
+            if sector == 1:
+                result[trailer, "B", keys[1]] = AuthFailure("new B rejected")
+            return result
+
+        self.reader.write_and_verify_profile_sector = one_sector
+        with self.assertRaises(AuthFailure):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(called, [0, 1])
+        self.assertEqual(self.reader.writes, [3, 7])
+        self.assertEqual(self.store.card_status(self.reader.card.uid), "PARTIAL")
+        self.assertEqual(len(self.store.card_keys(self.reader.card.uid)[1]), 16)
+        self.assertEqual(self.ledger.recent()[0][5], "PARTIAL")
+
+    def test_changed_legacy_data_after_snapshot_is_not_cleared(self):
+        self.reader.blocks[4] = "AA" * 16
+        self.store.set_legacy_data({4: "AA" * 16})
+        scans = []
+
+        def image(card, key_a, progress=None):
+            scans.append(1)
+            captured = dict(self.reader.blocks)
+            if len(scans) == 2:
+                self.reader.blocks[4] = "BB" * 16
+            return captured
+
+        def clear(card, block, expected, factory_a):
+            if self.reader.blocks[block] != expected:
+                raise IssuerError("Данные изменились перед очисткой")
+            self.reader.write_block(block, "A", factory_a, ZERO)
+
+        self.reader.read_profile_image = image
+        self.reader.clear_known_profile_block = clear
+        with self.assertRaisesRegex(IssuerError, "изменились"):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(len(scans), 2)
+        self.assertEqual(self.reader.writes, [])
+        self.assertEqual(self.reader.blocks[4], "BB" * 16)
+
+    def test_uid_guards_are_not_reported_as_sqlite_time(self):
+        self.reader.fudan = False
+        metrics = {}
+        original_identify = self.reader.identify
+
+        def counted_identify():
+            stage = getattr(self.reader, "stage", "idle")
+            entry = metrics.setdefault(stage, {"processes": 0, "commands": 0,
+                                               "seconds": 0.0, "failures": 0})
+            entry["processes"] += 1
+            entry["commands"] += 1
+            return original_identify()
+
+        self.reader.identify = counted_identify
+        self.reader.metrics_snapshot = lambda: {name: value.copy()
+                                                for name, value in metrics.items()}
+        with patch.object(logging.getLogger("cardissuer.timing"), "info") as write:
+            self.issuer.issue(self.reader.card)
+        payload = json.loads(write.call_args.args[-1])
+        self.assertNotIn("sqlite_sector_00", payload["iceman"])
+        self.assertEqual(payload["iceman"]["guard_before_write_01"]["processes"], 1)
 
     def test_sl1_key_b_is_written_only_in_sector_13(self):
         self.store.configure_sl1("B", "C0DE00000009", "test-2")

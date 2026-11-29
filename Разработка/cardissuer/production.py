@@ -68,6 +68,7 @@ class ProductionIssuer:
         self.magic_adapter = MagicGen1aAdapter()
         self.trial_uid = trial_uid
         self._timing: CardTiming | None = None
+        self._last_factory_image: dict[int, str] | None = None
 
     def _mark(self, stage: str) -> None:
         if self._timing is not None:
@@ -190,6 +191,7 @@ class ProductionIssuer:
 
     def _preflight(self, card: Card, identity: CardIdentity, profile: str, state: dict,
                    *, allow_unlisted_clean: bool = False, phase: str = "PREFLIGHT") -> str:
+        self._last_factory_image = None
         if not card.classic_1k:
             raise IssuerError("Тип карты не подтверждён для выбранного профиля.")
         if profile == LEGACY_FUDAN_BATCH:
@@ -244,6 +246,7 @@ class ProductionIssuer:
         block0_hash = hashlib.sha256(bytes.fromhex(manufacturer)).hexdigest()
         if profile == LEGACY_FUDAN_BATCH and observed_markers != legacy_markers:
             raise IssuerError("Исходные данные партии Fudan неполные или отличаются; карта не допущена.")
+        self._last_factory_image = image
         return block0_hash
 
     def classify(self, card: Card, identity: CardIdentity | None = None,
@@ -481,8 +484,8 @@ class ProductionIssuer:
             self._mark("prepare_data")
             bulk_magic = getattr(self.reader, "read_magic_image", None)
             preparation_image = (bulk_magic(card) if profile == MAGIC_GEN1A_TEST and callable(bulk_magic)
-                                 else None)
-            if preparation_image is not None:
+                                 else self._last_factory_image if profile != MAGIC_GEN1A_TEST else None)
+            if profile == MAGIC_GEN1A_TEST and preparation_image is not None:
                 template = state["magic_test"]["template"]
                 if (self._check_magic_block0(card, preparation_image[0]) != block0_hash or
                         any(preparation_image[block] != template[str(block)] for block in range(1, 64))):
@@ -502,12 +505,30 @@ class ProductionIssuer:
                         continue
                     if profile == MAGIC_GEN1A_TEST:
                         raise IssuerError(f"Magic Gen1a: блок {block} содержит данные; запись запрещена.")
+                    fast_clear = getattr(self.reader, "clear_known_profile_block", None)
+                    if callable(fast_clear):
+                        if self.stop():
+                            raise Cancelled("Операция остановлена до очистки блока.")
+                        writes += 1
+                        self._mark(f"data_clear_{block:02d}")
+                        fast_clear(card, block, rows[block], self.settings.factory_a)
+                        self._mark("prepare_data")
+                        continue
+                    # The full preflight proved the batch. Re-read only a block
+                    # that will actually be cleared, immediately before writing.
+                    if preparation_image is not None:
+                        self._guard(card)
+                        if self.reader.read_block(block, "A", self.settings.factory_a) != rows[block]:
+                            raise IssuerError(f"Блок {block}: данные изменились перед очисткой.")
+                        self._guard(card)
                     writes += 1
+                    self._mark(f"data_clear_{block:02d}")
                     self.reader.write_block(block, "A", self.settings.factory_a, ZERO)
                     self._guard(card)
                     if self.reader.read_block(block, "A", self.settings.factory_a) != ZERO:
                         raise IssuerError(f"Блок {block}: очистка не подтверждена.")
                     self._guard(card)
+                    self._mark("prepare_data")
             self.progress(16, "PREPARING", "Данные всех 16 секторов подготовлены")
 
             # No trailer changes until the complete data image has been checked.
@@ -541,18 +562,36 @@ class ProductionIssuer:
             proofs: list[IssueSectorProof] = []
             for sector, (key_a, key_b) in enumerate(keys):
                 self.progress(sector, "VERIFYING", f"Записываем ключи и ACL сектора {sector + 1}/16; проверяем защиту")
-                self._guard(card)
                 trailer = key_a + "0870FF69" + key_b
                 writes += 1
-                self._mark(f"trailer_write_and_readback_{sector:02d}")
-                if profile == MAGIC_GEN1A_TEST:
-                    self.magic_adapter.write_trailer(self.reader, card, sector, trailer)
+                one_sector = (getattr(self.reader, "write_and_verify_profile_sector", None)
+                              if profile != MAGIC_GEN1A_TEST else None)
+                if callable(one_sector):
+                    if self.stop():
+                        raise Cancelled("Операция остановлена до записи сектора.")
+                    self._mark(f"guard_before_write_{sector:02d}")
+                    self._guard(card)
+                    self._mark(f"write_and_physical_proof_{sector:02d}")
+                    batched = one_sector(
+                        card, sector, (key_a, key_b),
+                        (self.settings.factory_a, self.settings.factory_b))
+                    self._mark(f"validate_proof_{sector:02d}")
+                    proof = self._verify_sector(card, sector, key_a, key_b,
+                                                batched=batched)
                 else:
-                    self.reader.write_profile_trailer(sector * 4 + 3, "A", self.settings.factory_a, trailer)
-                self._guard(card)
-                self._mark(f"verify_keys_acl_and_access_{sector:02d}")
-                proofs.append(self._verify_sector(card, sector, key_a, key_b,
-                                                  verify_all_data=profile == MAGIC_GEN1A_TEST))
+                    self._mark(f"guard_before_write_{sector:02d}")
+                    self._guard(card)
+                    self._mark(f"trailer_write_and_readback_{sector:02d}")
+                    if profile == MAGIC_GEN1A_TEST:
+                        self.magic_adapter.write_trailer(self.reader, card, sector, trailer)
+                    else:
+                        self.reader.write_profile_trailer(sector * 4 + 3, "A", self.settings.factory_a, trailer)
+                    self._mark(f"guard_after_write_{sector:02d}")
+                    self._guard(card)
+                    self._mark(f"verify_keys_acl_and_access_{sector:02d}")
+                    proof = self._verify_sector(card, sector, key_a, key_b,
+                                                verify_all_data=profile == MAGIC_GEN1A_TEST)
+                proofs.append(proof)
                 self._mark(f"sqlite_sector_{sector:02d}")
                 self.ledger.sector(operation, sector, "VERIFIED")
                 self.progress(sector + 1, "SECTOR_VERIFIED",
@@ -598,13 +637,14 @@ class ProductionIssuer:
             raise IssuerError("Выпуск прерван внутренней ошибкой; карта требует проверки.") from None
 
     def _verify_sector(self, card: Card, sector: int, key_a: str, key_b: str,
-                       *, verify_all_data: bool = False) -> IssueSectorProof:
+                       *, verify_all_data: bool = False,
+                       batched: dict[tuple[int, str, str], str | IssuerError] | None = None) -> IssueSectorProof:
         trailer = sector * 4 + 3
         batch_read = getattr(self.reader, "read_verification_sector", None)
-        batched = (batch_read(card, sector, (key_a, key_b),
-                              (self.settings.factory_a, self.settings.factory_b),
-                              verify_all_data=verify_all_data)
-                   if callable(batch_read) else None)
+        if batched is None and callable(batch_read):
+            batched = batch_read(card, sector, (key_a, key_b),
+                                 (self.settings.factory_a, self.settings.factory_b),
+                                 verify_all_data=verify_all_data)
 
         def read(block: int, kind: str, key: str) -> str:
             if batched is None:
