@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from collections.abc import Iterator
 import re
 import subprocess
+import time
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Literal, Protocol
@@ -189,8 +190,29 @@ class ProxmarkReader:
         base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "CardIssuer"
         self.discovery = discovery or DeviceDiscovery(base / "last-device.json")
         self.manual_port: str | None = None
+        self.stage = "idle"
+        self._metrics: dict[str, dict[str, float | int]] = {}
+
+    def metrics_snapshot(self) -> dict[str, dict[str, float | int]]:
+        return {stage: values.copy() for stage, values in self._metrics.items()}
 
     def _run(self, port: str, command: str, *, probe: bool = False) -> tuple[int, str]:
+        started = time.perf_counter()
+        failed = False
+        try:
+            return self._run_impl(port, command, probe=probe)
+        except Exception:
+            failed = True
+            raise
+        finally:
+            stats = self._metrics.setdefault(self.stage, {
+                "processes": 0, "commands": 0, "seconds": 0.0, "failures": 0})
+            stats["processes"] += 1
+            stats["commands"] += command.count(";") + 1
+            stats["seconds"] += time.perf_counter() - started
+            stats["failures"] += int(failed)
+
+    def _run_impl(self, port: str, command: str, *, probe: bool = False) -> tuple[int, str]:
         executable = self.settings.executable
         libraries = executable.parent / "libs"
         env = os.environ.copy()
@@ -273,6 +295,155 @@ class ProxmarkReader:
         except ConnectionFailure:
             self.port = None
             raise
+
+    def _read_batch(self, commands: tuple[str, ...]) -> tuple[str, ...]:
+        """Run a small read-only Iceman batch and verify every echoed command."""
+        if not commands or len(commands) > 16 or any(not (
+                command == "hf 14a reader" or
+                re.fullmatch(r"hf mf cgetsc --sec (?:[0-9]|1[0-5])", command) or
+                re.fullmatch(r"hf mf rdsc --sec (?:[0-9]|1[0-5]) -a -k [0-9A-F]{12}", command) or
+                re.fullmatch(r"hf mf rdbl --blk (?:[0-9]|[1-5][0-9]|6[0-3]) -[ab] -k [0-9A-F]{12}", command))
+                for command in commands):
+            raise IssuerError("Пакет Iceman содержит неподдерживаемую операцию.")
+        code, output = self._command("; ".join(commands))
+        markers = list(re.finditer(r"(?m)^\[usb\|script\] pm3 --> ([^\r\n]+)\r?$", output))
+        if code != 0 or len(markers) != len(commands):
+            raise IssuerError("Пакетное чтение Iceman не подтвердило все команды.")
+        if any(match.group(1).strip() != expected for match, expected in zip(markers, commands)):
+            raise IssuerError("Пакетное чтение Iceman вернуло команды в неожиданном порядке.")
+        return tuple(output[match.end():markers[index + 1].start()
+                            if index + 1 < len(markers) else len(output)]
+                     for index, match in enumerate(markers))
+
+    def read_magic_image(self, card: Card, progress=None) -> dict[int, str]:
+        """Four guarded, read-only batches; every sector has UID checks on both sides."""
+        if not card.classic_1k:
+            raise IssuerError("Magic Gen1a: карта несовместима с чтением Classic 1K.")
+        image: dict[int, str] = {}
+        for first in range(0, 16, 4):
+            commands = tuple(item for sector in range(first, first + 4)
+                             for item in ("hf 14a reader", f"hf mf cgetsc --sec {sector}",
+                                          "hf 14a reader"))
+            replies = self._read_batch(commands)
+            for offset, sector in enumerate(range(first, first + 4)):
+                before, contents, after = replies[offset * 3:offset * 3 + 3]
+                if parse_card(before) != card or parse_card(after) != card:
+                    raise IssuerError("Magic Gen1a: карта сменилась во время пакетного чтения.")
+                if NEGATIVE.search(contents):
+                    raise BackdoorAmbiguous(f"Magic Gen1a: сектор {sector} не подтверждён аппаратным чтением.")
+                rows = [(int(number), "".join(data.split()).upper())
+                        for number, data in ROWS.findall(contents)]
+                expected = set(range(sector * 4, sector * 4 + 4))
+                if len(rows) != 4 or {number for number, _ in rows} != expected:
+                    raise BackdoorAmbiguous(f"Magic Gen1a: сектор {sector} прочитан неполностью.")
+                image.update(rows)
+                if progress:
+                    progress(sector)
+        return image
+
+    def read_profile_image(self, card: Card, key_a: str, progress=None) -> dict[int, str]:
+        """Read a factory-key Classic 1K image in guarded four-sector batches."""
+        if not card.classic_1k:
+            raise IssuerError("Карта несовместима с чтением Classic 1K.")
+        key_a = hex_field(key_a, 12, "Исходный Key A")
+        image: dict[int, str] = {}
+        for first in range(0, 16, 4):
+            commands = tuple(item for sector in range(first, first + 4)
+                             for item in ("hf 14a reader",
+                                          f"hf mf rdsc --sec {sector} -a -k {key_a}",
+                                          "hf 14a reader"))
+            replies = self._read_batch(commands)
+            for offset, sector in enumerate(range(first, first + 4)):
+                before, contents, after = replies[offset * 3:offset * 3 + 3]
+                if parse_card(before) != card or parse_card(after) != card:
+                    raise IssuerError("Карта сменилась во время чтения исходного состояния.")
+                if NEGATIVE.search(contents) or AUTH_ERROR.search(contents):
+                    raise IssuerError(f"Сектор {sector}: исходный Key A не подтвердился.")
+                image.update(parse_sector(contents, sector))
+                if progress:
+                    progress(sector)
+        return image
+
+    def read_stored_sector(self, card: Card, sector: int,
+                           keys: tuple[str, str]) -> dict[tuple[int, str], str | IssuerError]:
+        """Batch saved-key authentication and data checks, with UID guards."""
+        if not card.classic_1k or sector not in SECTORS:
+            raise IssuerError("Сектор несовместим с проверкой ключей Classic 1K.")
+        key_a, key_b = (hex_field(key, 12, "Сохранённый ключ") for key in keys)
+        trailer = sector * 4 + 3
+        blocks = tuple(block for block in range(sector * 4, trailer) if block != 0)
+        operations = ((trailer, "A", key_a), (trailer, "B", key_b)) + tuple(
+            (block, "A", key_a) for block in blocks)
+        commands = ("hf 14a reader",) + tuple(
+            f"hf mf rdbl --blk {block} -{kind.lower()} -k {key}"
+            for block, kind, key in operations) + ("hf 14a reader",)
+        replies = self._read_batch(commands)
+        if parse_card(replies[0]) != card or parse_card(replies[-1]) != card:
+            raise IssuerError("Карта сменилась при пакетной проверке сохранённых ключей.")
+        results: dict[tuple[int, str], str | IssuerError] = {}
+        for (block, kind, _key), reply in zip(operations, replies[1:-1]):
+            try:
+                results[block, kind] = self._parse_read_block(block, kind, 0, reply)
+            except (AuthFailure, ReadDenied, IssuerError) as exc:
+                results[block, kind] = exc
+        return results
+
+    def read_source_trailers(
+            self, card: Card, source_keys: tuple[tuple[str, str], ...],
+    ) -> dict[int, tuple[str, str]]:
+        """Authenticate the known source keys for all 16 sectors with per-sector UID guards."""
+        if not card.classic_1k or len(source_keys) != 16:
+            raise IssuerError("Исходные ключи не соответствуют Classic 1K.")
+        confirmed: dict[int, tuple[str, str]] = {}
+        for first in range(0, 16, 4):
+            commands = []
+            for sector in range(first, first + 4):
+                trailer = sector * 4 + 3
+                key_a, key_b = (hex_field(key, 12, "Исходный ключ")
+                                for key in source_keys[sector])
+                commands.extend(("hf 14a reader",
+                                 f"hf mf rdbl --blk {trailer} -a -k {key_a}",
+                                 f"hf mf rdbl --blk {trailer} -b -k {key_b}",
+                                 "hf 14a reader"))
+            replies = self._read_batch(tuple(commands))
+            for offset, sector in enumerate(range(first, first + 4)):
+                before, a_reply, b_reply, after = replies[offset * 4:offset * 4 + 4]
+                if parse_card(before) != card or parse_card(after) != card:
+                    raise IssuerError("Карта сменилась при проверке исходных ключей.")
+                trailer = sector * 4 + 3
+                confirmed[sector] = (
+                    self._parse_read_block(trailer, "A", 0, a_reply),
+                    self._parse_read_block(trailer, "B", 0, b_reply))
+        return confirmed
+
+    def read_verification_sector(
+            self, card: Card, sector: int, keys: tuple[str, str],
+            factory_keys: tuple[str, str], *, verify_all_data: bool,
+    ) -> dict[tuple[int, str, str], str | IssuerError]:
+        """Read-only post-write proof; never batch a write or accept a missing reply."""
+        if not card.classic_1k or sector not in SECTORS:
+            raise IssuerError("Сектор несовместим с проверкой Classic 1K.")
+        key_a, key_b = (hex_field(key, 12, "Новый ключ") for key in keys)
+        factory_a, factory_b = (hex_field(key, 12, "Заводской ключ") for key in factory_keys)
+        trailer = sector * 4 + 3
+        blocks = tuple(block for block in range(sector * 4, trailer) if block != 0)
+        checked = blocks if verify_all_data else blocks[:1]
+        operations = ((trailer, "A", key_a), (trailer, "B", key_b),
+                      (trailer, "A", factory_a), (trailer, "B", factory_b)) + tuple(
+                          (block, "A", key_a) for block in checked)
+        commands = ("hf 14a reader",) + tuple(
+            f"hf mf rdbl --blk {block} -{kind.lower()} -k {key}"
+            for block, kind, key in operations) + ("hf 14a reader",)
+        replies = self._read_batch(commands)
+        if parse_card(replies[0]) != card or parse_card(replies[-1]) != card:
+            raise IssuerError("Карта сменилась во время проверки записи.")
+        results: dict[tuple[int, str, str], str | IssuerError] = {}
+        for (block, kind, key), reply in zip(operations, replies[1:-1]):
+            try:
+                results[block, kind, key] = self._parse_read_block(block, kind, 0, reply)
+            except (AuthFailure, ReadDenied, IssuerError) as exc:
+                results[block, kind, key] = exc
+        return results
 
     def identify(self) -> Card | None:
         code, output = self._command("hf 14a reader")
@@ -380,6 +551,10 @@ class ProxmarkReader:
             raise IssuerError("Недопустимый блок или тип ключа.")
         key = hex_field(key, 12, "Ключ")
         code, output = self._command(f"hf mf rdbl --blk {block} -{kind.lower()} -k {key}")
+        return self._parse_read_block(block, kind, code, output)
+
+    @staticmethod
+    def _parse_read_block(block: int, kind: KeyType, code: int, output: str) -> str:
         pairs = ROWS.findall(output)
         if code == 0 and not NEGATIVE.search(output) and len(pairs) == 1 and int(pairs[0][0]) == block:
             return "".join(pairs[0][1].split()).upper()

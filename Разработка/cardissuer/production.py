@@ -10,6 +10,7 @@ from .model import AuthFailure, Cancelled, Card, ConnectionFailure, FACTORY_ACL,
 from .production_store import CLEAN_FINGERPRINTS, CLEAN_MIFARE_1K, LEGACY_FUDAN_BATCH, MAGIC_GEN1A_TEST, ProductionStore
 from .reader import CardIdentity, MagicIdentity, ProxmarkReader, ReadDenied
 from .rfid_adapters import MagicGen1aAdapter
+from .timing import CardTiming
 
 
 class AlreadyIssued(IssuerError):
@@ -66,6 +67,11 @@ class ProductionIssuer:
         self.stop = stop or (lambda: False)
         self.magic_adapter = MagicGen1aAdapter()
         self.trial_uid = trial_uid
+        self._timing: CardTiming | None = None
+
+    def _mark(self, stage: str) -> None:
+        if self._timing is not None:
+            self._timing.mark(stage)
 
     def _guard(self, card: Card) -> None:
         if self.stop():
@@ -101,10 +107,18 @@ class ProductionIssuer:
 
     def _magic_image(self, card: Card, phase: str) -> dict[int, str]:
         image = {}
-        for sector in range(16):
-            self.progress(sector, phase, f"Magic Gen1a: читаем исходный сектор {sector + 1}/16")
-            self._guard(card)
-            image.update(self.reader.read_magic_sector(card, sector))
+        if callable(getattr(self.reader, "read_magic_image", None)):
+            def update(sector: int) -> None:
+                if self.stop():
+                    raise Cancelled("Операция остановлена.")
+                self.progress(sector + 1, phase,
+                              f"Magic Gen1a: прочитан исходный сектор {sector + 1}/16")
+            image = self.reader.read_magic_image(card, progress=update)
+        else:
+            for sector in range(16):
+                self.progress(sector, phase, f"Magic Gen1a: читаем исходный сектор {sector + 1}/16")
+                self._guard(card)
+                image.update(self.reader.read_magic_sector(card, sector))
         if set(image) != set(range(64)):
             raise IssuerError("Magic Gen1a: исходная память прочитана не полностью.")
         self._check_magic_block0(card, image[0])
@@ -129,24 +143,43 @@ class ProductionIssuer:
         template = config.get("template")
         if not config.get("enabled") or not isinstance(template, dict) or len(template) != 63:
             raise IssuerError("Для собственной тестовой партии Magic Gen1a один раз сохраните эталон в обслуживании.")
+        self._mark(f"{phase.lower()}_hardware_image")
         image = self._magic_image(card, phase)
+        self._mark(f"{phase.lower()}_template_comparison")
         for block in range(1, 64):
             if image[block] != template.get(str(block)):
                 raise IssuerError(f"Magic Gen1a: блок {block} не совпадает с защищённым эталоном; запись запрещена.")
+        self._mark(f"{phase.lower()}_source_key_auth")
+        batch_auth = getattr(self.reader, "read_source_trailers", None)
+        source_keys = tuple((image[sector * 4 + 3][:12], image[sector * 4 + 3][20:32])
+                            for sector in range(16))
+        if callable(batch_auth):
+            try:
+                confirmed = batch_auth(card, source_keys)
+            except IssuerError as exc:
+                raise IssuerError("Magic Gen1a: исходные ключи или UID не подтвердились "
+                                  "обычным чтением; запись запрещена.") from exc
+        else:
+            confirmed = {}
+            for sector, pair in enumerate(source_keys):
+                rows = []
+                for kind, key in zip(("A", "B"), pair):
+                    self._guard(card)
+                    try:
+                        rows.append(self.reader.read_block(sector * 4 + 3, kind, key))
+                    except IssuerError as exc:
+                        raise IssuerError(
+                            f"Magic Gen1a: исходный Key {kind} сектора {sector} не подтверждён "
+                            "обычной аутентификацией; запись запрещена.") from exc
+                confirmed[sector] = tuple(rows)
         for sector in range(16):
             trailer = image[sector * 4 + 3]
-            for kind, key in (("A", trailer[:12]), ("B", trailer[20:32])):
-                self._guard(card)
-                try:
-                    observed = self.reader.read_block(sector * 4 + 3, kind, key)
-                except IssuerError as exc:
-                    raise IssuerError(
-                        f"Magic Gen1a: исходный Key {kind} сектора {sector} не подтверждён "
-                        "обычной аутентификацией; запись запрещена.") from exc
+            for observed in confirmed[sector]:
                 if len(observed) != 32 or observed[12:20].upper() != trailer[12:20]:
                     raise IssuerError(
                         f"Magic Gen1a: ответ трейлера сектора {sector} не совпал с "
                         "исходным ACL/GPB; запись запрещена.")
+        self._mark(f"{phase.lower()}_block0")
         block0_hash = self._check_magic_block0(card, image[0])
         if self.trial_uid:
             trial = state.get("trial") or {}
@@ -175,11 +208,24 @@ class ProductionIssuer:
         manufacturer = None
         legacy_markers = {int(block) for block, value in allowed.items() if value != ZERO}
         observed_markers: set[int] = set()
+        self._mark(f"{phase.lower()}_factory_image")
+        bulk_read = getattr(self.reader, "read_profile_image", None)
+        image = (bulk_read(card, self.settings.factory_a,
+                           progress=lambda sector: self.progress(
+                               sector + 1, phase,
+                               f"Проверено исходное состояние сектора {sector + 1}/16"))
+                 if callable(bulk_read) else None)
+        if image is not None:
+            self._mark(f"{phase.lower()}_profile_comparison")
         for sector in range(16):
             self.progress(sector, phase, f"Проверяем исходное состояние сектора {sector + 1}/16")
-            self._guard(card)
-            rows = self.reader.read_sector(sector, "A", self.settings.factory_a)
-            self._guard(card)
+            if image is None:
+                self._guard(card)
+            rows = ({block: image[block] for block in range(sector * 4, sector * 4 + 4)}
+                    if image is not None else
+                    self.reader.read_sector(sector, "A", self.settings.factory_a))
+            if image is None:
+                self._guard(card)
             trailer = rows[sector * 4 + 3]
             if trailer[12:20] != FACTORY_ACL + "69" or trailer[20:32] != self.settings.factory_b:
                 raise IssuerError(f"Сектор {sector}: исходные ключи или ACL не соответствуют профилю.")
@@ -351,6 +397,18 @@ class ProductionIssuer:
         return IssuedCheck(True, reason, report, profile)
 
     def issue(self, card: Card) -> IssueResult:
+        timing = CardTiming(self.reader, "ISSUE")
+        self._timing = timing
+        result = None
+        try:
+            result = self._issue_impl(card)
+            return result
+        finally:
+            timing.finish(card.uid, "ISSUED" if result is not None else "FAILED_OR_REJECTED")
+            self._timing = None
+
+    def _issue_impl(self, card: Card) -> IssueResult:
+        self._mark("readiness_and_history")
         if self.trial_uid:
             trial = self.store.snapshot().get("trial") or {}
             if card.uid != self.trial_uid or trial.get("uid") != self.trial_uid:
@@ -366,11 +424,13 @@ class ProductionIssuer:
         if self.reader.port is None or not self.reader.allow_write:
             raise IssuerError("Proxmark3 не подключён в разрешённом режиме записи.")
         initial_sl1 = (state["magic_test"]["sl1"] if self.trial_uid else state["sl1"])
+        self._mark("sqlite_start")
         operation = self.ledger.start(card.uid, operator="local", profile="AUTO",
                                       version=initial_sl1["version"], port=self.reader.port)
         writes = 0
         reserved = False
         try:
+            self._mark("detect_and_type")
             self.progress(0, "IDENTIFYING", "Определяем тип карты и проверяем аппаратные особенности")
             self._guard(card)
             status = self.store.card_status(card.uid)
@@ -386,8 +446,10 @@ class ProductionIssuer:
             if self.trial_uid and not isinstance(identity, MagicIdentity):
                 raise IssuerError("Тестовая сборка допускает только подтверждённую Magic Gen1a.")
             self.progress(0, "IDENTIFIED", f"Тип носителя: {identity.fingerprint}")
+            self._mark("sqlite_identity")
             self.ledger.identity(operation, identity.fingerprint,
                                  identity.has_backdoor or identity.magic_unknown)
+            self._mark("initial_state_and_source_keys")
             profile, block0_hash = self.classify(card, identity, state)
             profile_missing = self.store.auto_readiness(profile)
             if profile_missing:
@@ -399,6 +461,7 @@ class ProductionIssuer:
                     "тестовая партия Magic Gen1a" if profile == MAGIC_GEN1A_TEST else "чистая карта")
             self.progress(16, "PREFLIGHT", f"Исходное состояние проверено: {name}")
             # A fresh full preflight immediately before reserving secrets and writing.
+            self._mark("prewrite_recheck")
             self._guard(card)
             rechecked = (self._preflight_magic(card, state, phase="RECHECK")
                          if profile == MAGIC_GEN1A_TEST else
@@ -410,16 +473,30 @@ class ProductionIssuer:
             if hashlib.sha256(bytes.fromhex(block0_data)).hexdigest() != block0_hash:
                 raise IssuerError("Блок 0 изменился перед записью.")
             self.progress(0, "RESERVING", "Готовим индивидуальные ключи для этой карты")
+            self._mark("dpapi_reserve")
             keys = self.store.reserve(card.uid, profile, identity.fingerprint, block0_hash)
             reserved = True
 
             # User data is brought to the documented empty profile while still readable.
+            self._mark("prepare_data")
+            bulk_magic = getattr(self.reader, "read_magic_image", None)
+            preparation_image = (bulk_magic(card) if profile == MAGIC_GEN1A_TEST and callable(bulk_magic)
+                                 else None)
+            if preparation_image is not None:
+                template = state["magic_test"]["template"]
+                if (self._check_magic_block0(card, preparation_image[0]) != block0_hash or
+                        any(preparation_image[block] != template[str(block)] for block in range(1, 64))):
+                    raise IssuerError("Magic Gen1a: состояние изменилось после резервирования ключей; запись запрещена.")
             for sector in range(16):
                 self.progress(sector, "PREPARING", f"Проверяем и очищаем разрешённые данные сектора {sector + 1}/16")
-                self._guard(card)
-                rows = (self.reader.read_magic_sector(card, sector) if profile == MAGIC_GEN1A_TEST else
+                if preparation_image is None:
+                    self._guard(card)
+                rows = ({block: preparation_image[block] for block in range(sector * 4, sector * 4 + 4)}
+                        if preparation_image is not None else
+                        self.reader.read_magic_sector(card, sector) if profile == MAGIC_GEN1A_TEST else
                         self.reader.read_sector(sector, "A", self.settings.factory_a))
-                self._guard(card)
+                if preparation_image is None:
+                    self._guard(card)
                 for block in range(sector * 4, sector * 4 + 3):
                     if block == 0 or rows[block] == ZERO:
                         continue
@@ -434,14 +511,31 @@ class ProductionIssuer:
             self.progress(16, "PREPARING", "Данные всех 16 секторов подготовлены")
 
             # No trailer changes until the complete data image has been checked.
+            self._mark("recheck_data")
+            bulk_profile = getattr(self.reader, "read_profile_image", None)
+            checked_image = (bulk_magic(card, progress=lambda sector: self.progress(
+                                sector + 1, "CHECKING_DATA",
+                                f"Повторно прочитан сектор {sector + 1}/16"))
+                             if profile == MAGIC_GEN1A_TEST and callable(bulk_magic)
+                             else bulk_profile(card, self.settings.factory_a,
+                                               progress=lambda sector: self.progress(
+                                                   sector + 1, "CHECKING_DATA",
+                                                   f"Повторно прочитан сектор {sector + 1}/16"))
+                             if profile != MAGIC_GEN1A_TEST and callable(bulk_profile) else None)
+            if preparation_image is not None and checked_image is not None and checked_image != preparation_image:
+                raise IssuerError("Magic Gen1a: память изменилась перед записью трейлеров.")
             for sector in range(16):
                 self.progress(sector, "CHECKING_DATA", f"Повторно проверяем данные сектора {sector + 1}/16")
-                self._guard(card)
-                rows = (self.reader.read_magic_sector(card, sector) if profile == MAGIC_GEN1A_TEST else
+                if checked_image is None:
+                    self._guard(card)
+                rows = ({block: checked_image[block] for block in range(sector * 4, sector * 4 + 4)}
+                        if checked_image is not None else
+                        self.reader.read_magic_sector(card, sector) if profile == MAGIC_GEN1A_TEST else
                         self.reader.read_sector(sector, "A", self.settings.factory_a))
                 if any(rows[block] != ZERO for block in range(sector * 4, sector * 4 + 3) if block != 0):
                     raise IssuerError(f"Сектор {sector}: данные перед установкой ACL не подтверждены.")
-                self._guard(card)
+                if checked_image is None:
+                    self._guard(card)
             self.progress(16, "CHECKING_DATA", "Данные всех 16 секторов подтверждены")
 
             proofs: list[IssueSectorProof] = []
@@ -450,27 +544,33 @@ class ProductionIssuer:
                 self._guard(card)
                 trailer = key_a + "0870FF69" + key_b
                 writes += 1
+                self._mark(f"trailer_write_and_readback_{sector:02d}")
                 if profile == MAGIC_GEN1A_TEST:
                     self.magic_adapter.write_trailer(self.reader, card, sector, trailer)
                 else:
                     self.reader.write_profile_trailer(sector * 4 + 3, "A", self.settings.factory_a, trailer)
                 self._guard(card)
+                self._mark(f"verify_keys_acl_and_access_{sector:02d}")
                 proofs.append(self._verify_sector(card, sector, key_a, key_b,
                                                   verify_all_data=profile == MAGIC_GEN1A_TEST))
+                self._mark(f"sqlite_sector_{sector:02d}")
                 self.ledger.sector(operation, sector, "VERIFIED")
                 self.progress(sector + 1, "SECTOR_VERIFIED",
                               f"Сектор {sector + 1}/16: Key A/B, ACL и чтение данных проверены")
             self.progress(16, "VERIFYING", "Ключи и ACL всех 16 секторов проверены")
 
             self.progress(16, "FINALIZING", "Проверяем UID и сохраняем результат в журнал")
+            self._mark("final_uid_and_block0")
             if self.reader.identify() != card:
                 raise IssuerError("Карта не подтверждена после записи всех секторов.")
             if profile == MAGIC_GEN1A_TEST:
                 block0_data = self.reader.read_magic_block(card, 0)
                 if self._check_magic_block0(card, block0_data) != block0_hash:
                     raise IssuerError("Magic Gen1a: блок 0 изменился во время выпуска.")
+            self._mark("dpapi_finish")
             self.store.mark(card.uid, "ISSUED")
             try:
+                self._mark("sqlite_finish")
                 self.ledger.finish(operation, "ISSUED")
             except Exception:
                 # The card is already verified and the protected key store is authoritative.
@@ -500,30 +600,43 @@ class ProductionIssuer:
     def _verify_sector(self, card: Card, sector: int, key_a: str, key_b: str,
                        *, verify_all_data: bool = False) -> IssueSectorProof:
         trailer = sector * 4 + 3
+        batch_read = getattr(self.reader, "read_verification_sector", None)
+        batched = (batch_read(card, sector, (key_a, key_b),
+                              (self.settings.factory_a, self.settings.factory_b),
+                              verify_all_data=verify_all_data)
+                   if callable(batch_read) else None)
+
+        def read(block: int, kind: str, key: str) -> str:
+            if batched is None:
+                self._guard(card)
+                return self.reader.read_block(block, kind, key)
+            value = batched[block, kind, key]
+            if isinstance(value, IssuerError):
+                raise value
+            return value
+
         acl, gpb = "", ""
         for kind, key in (("A", key_a), ("B", key_b)):
-            self._guard(card)
-            value = self.reader.read_block(trailer, kind, key)
+            value = read(trailer, kind, key)
             if value[12:20] != "0870FF69":
                 raise IssuerError(f"Сектор {sector}: права доступа не подтверждены.")
             acl, gpb = value[12:18], value[18:20]
-            self._guard(card)
         for kind, factory in (("A", self.settings.factory_a), ("B", self.settings.factory_b)):
             try:
-                self.reader.read_block(trailer, kind, factory)
+                read(trailer, kind, factory)
             except AuthFailure:
                 pass
             else:
                 raise IssuerError(f"Сектор {sector}: заводской ключ {kind} всё ещё действует.")
-        self._guard(card)
         data_blocks = tuple(range(sector * 4 + (1 if sector == 0 else 0), trailer))
         checked = data_blocks if verify_all_data else data_blocks[:1]
         for block in checked:
-            self._guard(card)
             try:
-                self.reader.read_block(block, "A", key_a)
+                read(block, "A", key_a)
             except ReadDenied:
-                self._guard(card)
+                pass
             else:
                 raise IssuerError(f"Сектор {sector}, блок {block}: обычное чтение данных не закрыто.")
+        if batched is None:
+            self._guard(card)
         return IssueSectorProof(sector, key_a, key_b, acl, gpb, data_blocks, checked, True)

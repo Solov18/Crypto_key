@@ -13,6 +13,7 @@ from .reader import (ABSENT, ANSI, AUTH_ERROR, ROWS, BackdoorAmbiguous,
                      BackdoorUnavailable, ProxmarkReader, ReadDenied, parse_card)
 from .production_store import ProductionStore
 from .rfid_adapters import AdapterSelection, MediaObservation, select_adapter
+from .timing import CardTiming
 
 STATES = frozenset({"NOT_STARTED", "DETECTING", "IDENTIFIED", "READING_SECTORS",
                     "PARTIAL", "COMPLETED", "ERROR", "CANCELLED"})
@@ -313,6 +314,11 @@ class DiagnosticEngine:
         self._absent_keys: set[str] = set()
         self._card_record: tuple[str, tuple[tuple[str, str], ...]] | None = None
         self._last_report: DiagnosticReport | None = None
+        self._timing: CardTiming | None = None
+
+    def _mark(self, stage: str) -> None:
+        if self._timing is not None:
+            self._timing.mark(stage)
 
     def _emit(self, report: DiagnosticReport, text: str) -> None:
         self._last_report = report
@@ -451,7 +457,9 @@ class DiagnosticEngine:
         """Verify both saved keys through physical trailer reads, then probe data rights."""
         numbers = sector_blocks(number, 16)
         trailer = numbers.stop - 1
-        if self.reader.identify() != card:
+        batch_read = getattr(self.reader, "read_stored_sector", None)
+        batch = batch_read(card, number, keys) if callable(batch_read) else None
+        if batch is None and self.reader.identify() != card:
             raise IssuerError("Карта снята или заменена во время диагностики.")
         checks: dict[str, str] = {}
         trailers: list[str] = []
@@ -460,7 +468,9 @@ class DiagnosticEngine:
             if self.stop():
                 raise IssuerError("Диагностика остановлена.")
             try:
-                raw = self.reader.read_block(trailer, kind, key)
+                raw = batch[trailer, kind] if batch is not None else self.reader.read_block(trailer, kind, key)
+                if isinstance(raw, IssuerError):
+                    raise raw
                 if not re.fullmatch(r"[0-9A-Fa-f]{32}", raw):
                     raise IssuerError("Ответ трейлера не подтверждён.")
                 trailers.append(raw.upper())
@@ -501,18 +511,24 @@ class DiagnosticEngine:
                 if checks[kind] != "Успешная аутентификация":
                     continue
                 try:
-                    value = self.reader.read_block(block, kind, key)
+                    value = (batch[block, kind] if batch is not None and (block, kind) in batch
+                             else self.reader.read_block(block, kind, key))
+                    if isinstance(value, IssuerError):
+                        raise value
                     access = "Чтение доступно; " + _block_rights(block, numbers, conditions)
                     break
                 except ReadDenied:
+                    value = None
                     access = "Чтение запрещено ACL"
                     if conditions == (7, 7, 7, 3):
                         break
                 except AuthFailure:
+                    value = None
                     access = "Ошибка аутентификации при чтении блока"
                 except ConnectionFailure:
                     raise
                 except IssuerError as exc:
+                    value = None
                     if self.reader.identify() != card:
                         raise IssuerError("Карта снята или заменена во время диагностики.") from None
                     access = str(exc)
@@ -606,6 +622,7 @@ class DiagnosticEngine:
                        reason="Тип памяти не подтверждён; чтение блоков не выполнялось")
 
     def _diagnose_classic(self, card: Card, report: DiagnosticReport, sectors: int) -> DiagnosticReport:
+        self._mark("load_saved_keys")
         report = replace(report, state="READING_SECTORS")
         self._emit(report, "Проверяем разрешённые ключи секторов…")
         if self.store and sectors == 16:
@@ -622,6 +639,7 @@ class DiagnosticEngine:
                 report = replace(report, warnings=report.warnings +
                                  ("Для UID нет записи Card Issuer: значения Key A/B неизвестны, "
                                   "если проверенные известные ключи не подойдут",))
+        self._mark("source_keys")
         self._probe_known_keys(card, sectors)
         if self.stop():
             return replace(report, state="CANCELLED", reason="Остановлено оператором")
@@ -629,6 +647,7 @@ class DiagnosticEngine:
             report = replace(report, warnings=report.warnings +
                              ("Разрешённые ключи не подошли ни к одному сектору",))
         for number in range(sectors):
+            self._mark("sector_keys_acl_data")
             if self.stop():
                 return replace(report, state="CANCELLED", reason="Остановлено оператором")
             try:
@@ -686,14 +705,28 @@ class DiagnosticEngine:
             return replace(report, state="PARTIAL", backdoor_status="NOT_TESTED",
                            reason="Адаптер считывателя не поддерживает проверку Magic backdoor")
         report = replace(report, state="READING_SECTORS", reason="")
+        self._mark("magic_hardware_read")
         self._emit(report, "Проверяем аппаратное чтение Magic Gen1a…")
         sectors = list(report.sectors)
         image: dict[int, str] = {}
+        bulk_read = getattr(self.reader, "read_magic_image", None)
+        try:
+            bulk_image = bulk_read(card) if callable(bulk_read) else None
+        except ConnectionFailure as exc:
+            return replace(report, state="PARTIAL", backdoor_status="ERROR",
+                           backdoor_method="hf mf cgetsc", reason=str(exc),
+                           errors=report.errors + (str(exc),))
+        except (BackdoorUnavailable, BackdoorAmbiguous, IssuerError) as exc:
+            return replace(report, state="PARTIAL", backdoor_status="AMBIGUOUS",
+                           backdoor_method="hf mf cgetsc", reason=str(exc),
+                           errors=report.errors + (str(exc),))
         for number, sector in enumerate(sectors):
+            self._mark("magic_access_and_template")
             if self.stop():
                 return replace(report, state="CANCELLED", reason="Остановлено оператором")
             try:
-                raw = self.reader.read_magic_sector(card, number)
+                raw = ({block: bulk_image[block] for block in range(number * 4, number * 4 + 4)}
+                       if bulk_image is not None else self.reader.read_magic_sector(card, number))
             except BackdoorUnavailable as exc:
                 if self.reader.identify() != card:
                     return replace(report, state="PARTIAL", backdoor_status="ERROR",
@@ -740,6 +773,7 @@ class DiagnosticEngine:
                                    errors=report.errors + (reason,))
             image.update(raw)
             trailer = raw[number * 4 + 3]
+            ordinary_access = {block.number: block.access for block in sector.blocks}
             acl, gpb = trailer[12:18], trailer[18:20]
             try:
                 conditions = acl_conditions(acl)
@@ -817,6 +851,13 @@ class DiagnosticEngine:
                 for block in sectors[number].blocks:
                     if block.kind == "Трейлер" or block.number == 0:
                         checked_blocks.append(block)
+                        continue
+                    if ordinary_access.get(block.number) == "Чтение запрещено ACL":
+                        # _stored_sector already tested this exact block with Key A.
+                        # Keep that physical evidence; a second rdbl proves nothing new.
+                        checked_blocks.append(replace(
+                            block, access="Чтение запрещено ACL; через Magic backdoor данные доступны",
+                            method="MIFARE_DENIED+MAGIC_BACKDOOR"))
                         continue
                     if self.stop():
                         return replace(report, state="CANCELLED", reason="Остановлено оператором")
@@ -898,6 +939,19 @@ class DiagnosticEngine:
                        if report.errors else "")
 
     def run(self) -> DiagnosticReport:
+        timing = CardTiming(self.reader, "DIAGNOSTIC")
+        self._timing = timing
+        result = None
+        try:
+            result = self._run_impl()
+            return result
+        finally:
+            timing.finish(result.uid if result is not None else
+                          self._last_report.uid if self._last_report is not None else "",
+                          result.state if result is not None else "ERROR")
+            self._timing = None
+
+    def _run_impl(self) -> DiagnosticReport:
         self._card_record = None
         self._secure_state = None
         self._absent_keys.clear()
@@ -921,6 +975,7 @@ class DiagnosticEngine:
                                  sector_count=sectors, block_count=64 if sectors == 16 else
                                  256 if sectors == 40 else 0)
                 self._emit(report, f"UID {card.uid} · {model}")
+                self._mark("hardware_features")
                 magic_14a = prng_14a = None
                 try:
                     info_code, info_14a = self.reader._command("hf 14a info")
@@ -944,6 +999,7 @@ class DiagnosticEngine:
                                      ("hf 14a info недоступен: " + str(exc),))
                 self._emit(report, "Аппаратные особенности считаны")
                 if sectors:
+                    self._mark("type_manufacturer_magic")
                     try:
                         info_code, info = self.reader._command("hf mf info")
                         if info_code != 0:

@@ -135,8 +135,16 @@ class MagicIssuanceTests(unittest.TestCase):
             self.assertEqual(self.reader.blocks[sector * 4 + 3],
                              key_a + "0870FF69" + key_b)
         self.assertEqual(self.ledger.recent()[0][4], MAGIC_GEN1A_TEST)
+        data_reads = []
+        original_read = self.reader.read_block
+        def count_read(block, kind, key):
+            if block and block % 4 != 3:
+                data_reads.append(block)
+            return original_read(block, kind, key)
+        self.reader.read_block = count_read
         self.reader.allow_write = False
         diagnostic = DiagnosticEngine(self.reader, self.settings, restarted).run()
+        self.assertEqual(len(data_reads), 47)  # Each protected data block is physically tried once.
         self.assertEqual(diagnostic.state, "COMPLETED")
         self.assertEqual(diagnostic.adapter.adapter_id, "MAGIC_GEN1A")
         self.assertEqual((diagnostic.verified_a, diagnostic.verified_b), (16, 16))
@@ -154,6 +162,55 @@ class MagicIssuanceTests(unittest.TestCase):
         with self.assertRaises(AlreadyIssued):
             issuer.issue(self.reader.card)
         self.assertEqual(len(self.ledger.recent()), operations_before)
+
+    def test_batched_magic_read_and_proof_preserve_verified_issue(self):
+        self._capture(self.reader.card)
+        calls = {"image": 0, "source": 0, "verification": 0}
+
+        def image(card, progress=None):
+            calls["image"] += 1
+            result = {}
+            for sector in range(16):
+                result.update(self.reader.read_magic_sector(card, sector))
+                if progress:
+                    progress(sector)
+            return result
+
+        def source(card, keys):
+            calls["source"] += 1
+            result = {}
+            for sector, pair in enumerate(keys):
+                trailer = sector * 4 + 3
+                result[sector] = tuple(
+                    self.reader.read_block(trailer, kind, key)
+                    for kind, key in zip(("A", "B"), pair))
+            return result
+
+        def verify(card, sector, keys, factory_keys, *, verify_all_data):
+            calls["verification"] += 1
+            trailer = sector * 4 + 3
+            checks = ((trailer, "A", keys[0]), (trailer, "B", keys[1]),
+                      (trailer, "A", factory_keys[0]),
+                      (trailer, "B", factory_keys[1]))
+            if verify_all_data:
+                checks += tuple((block, "A", keys[0]) for block in range(sector * 4, trailer)
+                                if block != 0)
+            result = {}
+            for block, kind, key in checks:
+                try:
+                    result[block, kind, key] = self.reader.read_block(block, kind, key)
+                except IssuerError as exc:
+                    result[block, kind, key] = exc
+            return result
+
+        self.reader.read_magic_image = image
+        self.reader.read_source_trailers = source
+        self.reader.read_verification_sector = verify
+        result = self.issuer.issue(self.reader.card)
+        self.assertEqual(len(result.sectors), 16)
+        self.assertEqual(len(self.reader.writes), 16)
+        self.assertEqual(calls, {"image": 4, "source": 2, "verification": 16})
+        self.assertEqual(self.store.card_status(self.reader.card.uid), "ISSUED")
 
     def test_registered_uid_with_changed_trailer_is_not_ready_or_rewritten(self):
         self._capture(self.reader.card)

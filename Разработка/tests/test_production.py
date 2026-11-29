@@ -148,6 +148,26 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(len(self.reader.writes), 16)
         self.assertEqual(self.ledger.recent()[0][4], CLEAN_MIFARE_1K)
 
+    def test_batched_factory_reads_keep_clean_issue_checks(self):
+        self.reader.fudan = False
+        calls = []
+        def image(card, key_a, progress=None):
+            self.assertEqual(card, self.reader.card)
+            self.assertEqual(key_a, self.settings.factory_a)
+            calls.append("image")
+            result = {}
+            for sector in range(16):
+                result.update(self.reader.read_sector(sector, "A", key_a))
+                if progress:
+                    progress(sector)
+            return result
+        self.reader.read_profile_image = image
+        result = self.issuer.issue(self.reader.card)
+        self.assertEqual(result.profile, CLEAN_MIFARE_1K)
+        self.assertEqual(len(result.sectors), 16)
+        self.assertEqual(len(self.reader.writes), 16)
+        self.assertEqual(calls, ["image"] * 3)
+
     def test_sl1_key_b_is_written_only_in_sector_13(self):
         self.store.configure_sl1("B", "C0DE00000009", "test-2")
         self.reader.fudan = False
