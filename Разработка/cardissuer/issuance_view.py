@@ -17,6 +17,7 @@ class IssuanceState(str, Enum):
     SUCCESS = "SUCCESS"
     ALREADY_ISSUED = "ALREADY_ISSUED"
     WARNING = "WARNING"
+    UNCONFIRMED = "UNCONFIRMED"
     ERROR = "ERROR"
     STOPPED = "STOPPED"
 
@@ -54,6 +55,9 @@ _VIEWS = {
     IssuanceState.WARNING: IssuanceView(
         "Карта не подходит для выдачи", "!", "#9a6800",
         "Уберите карту и отложите её для проверки. Другую карту приложите после пустого считывателя."),
+    IssuanceState.UNCONFIRMED: IssuanceView(
+        "Считывание карты не подтверждено", "!", "#9a6800",
+        "Уберите карту, дождитесь пустого считывателя и приложите один ключ снова."),
     IssuanceState.ERROR: IssuanceView(
         "Выдача не выполнена", "×", "#9b352e",
         "Уберите карту и отложите её. Проверьте указанную причину перед продолжением."),

@@ -19,7 +19,7 @@ from .diagnostics import DiagnosticEngine, DiagnosticReport
 from .issuance_report import report_from_issue
 from .issuance_view import IssuanceState, issuance_view
 from .model import Cancelled, Card, ConnectionFailure, IssuerError, save_client_path
-from .reader import MultipleDevices, ProxmarkReader
+from .reader import CardSelectionUnconfirmed, MultipleDevices, ProxmarkReader
 from .production import ProductionIssuer, AlreadyIssued, RecoveryRequired
 from .production_store import LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K, MAGIC_GEN1A_TEST
 from .paths import first_issue_root
@@ -1062,8 +1062,13 @@ class Window:
         if action == "presence" and self.production and not isinstance(exc, ConnectionFailure):
             self.empty_polls = 0
             self.await_removal = self.issuing
-            self._set_issuance_state(IssuanceState.WARNING, uid=uid,
-                                     detail=f"Не удалось подтвердить карту: {exc}")
+            if isinstance(exc, CardSelectionUnconfirmed):
+                self._set_issuance_state(IssuanceState.UNCONFIRMED, uid=None,
+                                         detail="Ответ считывателя неполный. Уберите карту и "
+                                                "приложите один ключ снова.")
+            else:
+                self._set_issuance_state(IssuanceState.WARNING, uid=uid,
+                                         detail=f"Не удалось подтвердить карту: {exc}")
         if action == "production_issue" and not isinstance(exc, ConnectionFailure):
             if self.single_issue:
                 self.stop_after_current = True
@@ -1258,7 +1263,8 @@ class Window:
         self.empty_polls = 0
         if self.await_removal:
             if self.issuance_state not in {IssuanceState.SUCCESS, IssuanceState.ALREADY_ISSUED,
-                                           IssuanceState.WARNING, IssuanceState.ERROR}:
+                                           IssuanceState.WARNING, IssuanceState.UNCONFIRMED,
+                                           IssuanceState.ERROR}:
                 self._set_issuance_state(IssuanceState.REMOVE, uid=card.uid,
                                          detail="Карта ещё на антенне. Дождитесь пустого считывателя.")
             self.status.set("Снимите ключ и дождитесь пустого считывателя.")
@@ -1738,10 +1744,17 @@ class Window:
         if (not self.closing and self.active is None and self.connected and
                 (self.issuing or self.await_removal or self.batch.get()
                  or self.service.waiting_for_removal is not None)):
-            work = self.service.reader.identify if self.production else self.service.presence
+            work = self._read_production_presence if self.production else self.service.presence
             self._start("presence", work)
         if not self.closing:
             self.root.after(1100, self._poll)
+
+    def _read_production_presence(self) -> Card | None:
+        """Retry one ambiguous poll; destructive guards still use strict identify."""
+        try:
+            return self.service.reader.identify()
+        except CardSelectionUnconfirmed:
+            return self.service.reader.identify()
 
     def _present(self, card: Card | None) -> None:
         if self.diagnostic_report is not None:

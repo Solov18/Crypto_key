@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from cardissuer.demo import DemoReader
 from cardissuer.model import AuthFailure, ConnectionFailure, IssuerError, Settings, ZERO
-from cardissuer.reader import ProxmarkReader, hardware_confirmed
+from cardissuer.reader import CardSelectionUnconfirmed, ProxmarkReader, hardware_confirmed
 from cardissuer.recovery import Recovery
 from cardissuer.service import IssuerService
 
@@ -128,6 +128,12 @@ class IcemanTests(unittest.TestCase):
             self.assertIsNone(self.reader.identify())
         with patch("subprocess.run", return_value=self.response("", 0)), self.assertRaises(IssuerError):
             self.reader.identify()
+
+    def test_incomplete_selection_is_not_a_confirmed_card_or_empty_field(self):
+        incomplete = "[+]  UID: A6 73 33 DB\n[+] ATQA: 00 04\n"
+        with patch("subprocess.run", return_value=self.response(incomplete)):
+            with self.assertRaises(CardSelectionUnconfirmed):
+                self.reader.identify()
 
 
 class RecoveryTests(unittest.TestCase):

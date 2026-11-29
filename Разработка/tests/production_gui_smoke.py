@@ -19,6 +19,7 @@ from cardissuer.production_store import LEGACY_FUDAN_BATCH, ProductionStore
 from cardissuer.service import IssuerService
 from cardissuer.ui import Window
 from cardissuer.issuance_view import IssuanceState
+from cardissuer.reader import CardSelectionUnconfirmed
 from tests.test_production import FakeReader
 from tests.test_diagnostics import DiagnosticReader
 
@@ -244,10 +245,22 @@ def main():
         assert window.issuance_state == IssuanceState.REMOVE
         assert reader.card.uid in window.card_info.get()
         assert reader.writes == []
-        window._error("presence", IssuerError("Iceman не подтвердил UID, ATQA и SAK одной карты."))
+        uncertain = CardSelectionUnconfirmed("Iceman не подтвердил UID, ATQA и SAK одной карты.")
+        with patch.object(reader, "identify", side_effect=(uncertain, reader.card)) as identify:
+            assert window._read_production_presence() == reader.card
+            assert identify.call_count == 2
+        with patch.object(reader, "identify", side_effect=(uncertain, uncertain)) as identify:
+            try:
+                window._read_production_presence()
+            except CardSelectionUnconfirmed:
+                pass
+            else:
+                raise AssertionError("Неполный ответ принят как карта")
+            assert identify.call_count == 2
+        window._error("presence", uncertain)
         assert window.connected and window.issuing and window.await_removal
-        assert window.issuance_state == IssuanceState.WARNING
-        assert "Iceman" in window.card_info.get()
+        assert window.issuance_state == IssuanceState.UNCONFIRMED
+        assert "неполный" in window.card_info.get()
         assert reader.writes == []
         window._production_presence(None)
         window._production_presence(None)

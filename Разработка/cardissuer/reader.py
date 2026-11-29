@@ -19,6 +19,11 @@ from .model import (
 from .discovery import DeviceDiscovery, PortCandidate
 
 KeyType = Literal["A", "B"]
+
+
+class CardSelectionUnconfirmed(IssuerError):
+    """A read-only selection returned incomplete or conflicting evidence."""
+
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 ROWS = re.compile(r"^\[=\][ \t]+(\d+)[ \t]+\|[ \t]*((?:[\dA-F]{2}[ \t]+){15}[\dA-F]{2})[ \t]*\|", re.I | re.M)
 VERSION_ERROR = re.compile(
@@ -86,7 +91,7 @@ def parse_card(output: str) -> Card | None:
     atqa = re.findall(r"^\[\+\][ \t]+ATQA:[ \t]*([0-9a-f]{2})[ \t]+([0-9a-f]{2})[ \t]*\r?$", output, re.I | re.M)
     sak = re.findall(r"^\[\+\][ \t]+SAK:[ \t]*([0-9a-f]{2})(?:[ \t]+\[\d+\])?[ \t]*\r?$", output, re.I | re.M)
     if len(uid_lines) != 1 or len(atqa) != 1 or len(sak) != 1 or ABSENT.search(output):
-        raise IssuerError("Iceman не подтвердил UID, ATQA и SAK одной карты.")
+        raise CardSelectionUnconfirmed("Iceman не подтвердил UID, ATQA и SAK одной карты.")
     uid = "".join(uid_lines[0].split()).upper()
     if not re.fullmatch(r"(?:[0-9A-F]{8}|[0-9A-F]{14}|[0-9A-F]{20})", uid):
         raise IssuerError("Получен некорректный UID.")
