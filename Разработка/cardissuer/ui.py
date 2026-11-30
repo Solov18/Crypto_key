@@ -21,7 +21,7 @@ from .issuance_view import IssuanceState, issuance_view
 from .model import Cancelled, Card, ConnectionFailure, IssuerError, save_client_path
 from .reader import CardSelectionUnconfirmed, MultipleDevices, ProxmarkReader
 from .production import ProductionIssuer, AlreadyIssued, RecoveryRequired
-from .production_store import LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K, MAGIC_GEN1A_TEST, VULNERABLE_CLASSIC_1K
+from .production_store import LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K, MAGIC_GEN1A_TEST, VULNERABLE_CLASSIC_1K, OWNED_STOCK_REPREPARE
 from .paths import first_issue_root
 from .service import EDITABLE, LOCKED, UNREADABLE, UNSAFE, IssuerService, Report
 
@@ -43,7 +43,8 @@ PROFILE_NAMES = {
     LEGACY_FUDAN_BATCH: "Текущая партия Fudan",
     CLEAN_MIFARE_1K: "Новые чистые карты",
     MAGIC_GEN1A_TEST: "Собственные тестовые Magic Gen1a",
-    VULNERABLE_CLASSIC_1K: "Пустая Classic 1K с отдельным SL1",
+    VULNERABLE_CLASSIC_1K: "Classic 1K с отдельным SL1",
+    OWNED_STOCK_REPREPARE: "Собственные заготовки · известные данные очищены",
 }
 
 
@@ -611,7 +612,10 @@ class Window:
                     "Выберите сектор: полные ключи, ACL, GPB и результаты проверки блоков показаны справа.")
                 self.diagnostic_summary.set(
                     "Все 16 секторов: Key A и Key B подтверждены; заводские ключи отклонены. "
-                    "Полные значения доступны во вкладке «Ключи всех секторов».")
+                    "Полные значения доступны во вкладке «Ключи всех секторов»." +
+                    (f" Известные данные {len(payload.preserved_data_blocks)} блоков сохранены "
+                     "без команды записи; после закрытия ACL их содержимое физически не проверено."
+                     if payload.preserved_data_blocks else ""))
                 verification = "Готово: 16 из 16 секторов проверены; Key A, Key B и ACL 0870FF подтверждены."
                 if payload.hardware_reason == "BACKDOOR":
                     verification += (" Аппаратная особенность: у чипа обнаружен дополнительный доступ (backdoor). "
@@ -626,6 +630,10 @@ class Window:
                 elif payload.hardware_reason == "MAGIC_GEN1A":
                     verification += (" Magic Gen1a: программные ключи и ACL проверены, но чип допускает "
                                      "обходной аппаратный доступ и слабее защищён от клонирования.")
+                if payload.preserved_data_blocks:
+                    verification += (" Данные прочитаны до записи и не перезаписывались; после "
+                                     "установки ACL их физическое содержимое не подтверждено. "
+                                     "Прежние ключи и правила доступа больше не действуют.")
                 self.hardware_info.set(verification)
                 self.adapter_info.set("")
                 self.operation_progress.set("Запись завершена: 16/16 секторов проверены.")
@@ -675,6 +683,11 @@ class Window:
                 self.status.set(f"Тип чистой карты подтверждён: {payload}. Теперь он определяется автоматически.")
             elif action == "admin_magic":
                 self.status.set("Эталон собственной тестовой партии Magic Gen1a сохранён в DPAPI.")
+            elif action == "admin_owned":
+                fingerprint, blocks = payload
+                self.status.set(f"Политика собственных заготовок включена для {fingerprint}: "
+                                f"{blocks} известных блоков будут очищаться после проверки. "
+                                "До записи каждый ключ проверяется отдельно.")
             elif action in {"scan", "issue", "lock"}:
                 self._show_report(payload)
                 if action == "scan":
@@ -1074,6 +1087,9 @@ class Window:
                 self._set_issuance_state(IssuanceState.WARNING, uid=uid,
                                          detail=f"Не удалось подтвердить карту: {exc}")
         if action == "production_issue" and not isinstance(exc, ConnectionFailure):
+            self.hardware_info.set("")
+            self.adapter_info.set("")
+            self.operation_progress.set("Проверка остановлена: " + str(exc))
             if self.single_issue:
                 self.stop_after_current = True
                 self.issuing = False
@@ -1091,6 +1107,9 @@ class Window:
                 self.status.set(str(exc) + " Выдача остановлена. Уберите карту; "
                                 "после проверки можно начать новую попытку.")
         elif action == "verify_issued" and not isinstance(exc, ConnectionFailure):
+            self.hardware_info.set("")
+            self.adapter_info.set("")
+            self.operation_progress.set("Проверка остановлена: " + str(exc))
             self.await_removal = True
             self._set_issuance_state(IssuanceState.ERROR, uid=uid, detail=str(exc))
         if isinstance(exc, MultipleDevices) and action == "connect":
@@ -1596,6 +1615,12 @@ class Window:
                   wraplength=440).pack(anchor="w", pady=(0, 6))
         ttk.Label(frame, text=f"Чистые карты: {len(state['clean']['fingerprints'])} дополнительно разрешённых типов",
                   wraplength=440).pack(anchor="w", pady=(0, 12))
+        owned = state["owned_stock"]
+        ttk.Label(frame, text=(
+            f"Собственные заготовки: {owned['fingerprint']}, известных блоков "
+            f"{len(owned['allowed_data'])}; очистка разрешена" if owned["enabled"] else
+            "Собственные заготовки: переподготовка отключена"),
+            wraplength=440).pack(anchor="w", pady=(0, 8))
         magic_config = state.get("magic_test") or {}
         ttk.Label(frame, text=("Magic Gen1a: эталон собственной тестовой партии сохранён"
                                if magic_config.get("enabled") else
@@ -1632,6 +1657,26 @@ class Window:
                             raise IssuerError("Приложите чистую эталонную карту.")
                         return self.production.register_clean_type(card)
                     self._start("admin_enroll", approve)
+                elif action == "owned":
+                    if not self.connected:
+                        raise IssuerError("Сначала подключите Proxmark3 и приложите образец собственной партии.")
+                    if not messagebox.askyesno(
+                            "Собственные заготовки",
+                            "Включить переподготовку только собственной новой партии? Программа "
+                            "запомнит тип и данные приложенного образца без его UID. При выдаче "
+                            "она будет очищать совпадающие известные блоки до смены ключей и ACL. "
+                            "После смены ACL старые приложения утратят доступ к этим данным. "
+                            "Не используйте действующий ключ как образец.", parent=self.root):
+                        return
+                    def capture_owned():
+                        card = self.production.reader.identify()
+                        if card is None:
+                            raise IssuerError("Приложите один образец собственной партии.")
+                        return self.production.capture_owned_stock(card)
+                    self._start("admin_owned", capture_owned)
+                elif action == "disable_owned":
+                    store.disable_owned_stock()
+                    self.status.set("Политика переподготовки собственных заготовок отключена.")
                 elif action == "quarantine":
                     uid = simpledialog.askstring("Изоляция карты", "UID незавершённой карты:", parent=self.root)
                     if uid is None:
@@ -1680,6 +1725,8 @@ class Window:
             ("Задать эталон блоков 4 и 5…", "manual"),
             ("Подтвердить тип чистой карты со считывателя", "clean"),
             ("Сохранить эталон собственной тестовой Magic Gen1a", "magic"),
+            ("Разрешить переподготовку собственной партии по образцу…", "owned"),
+            ("Отключить переподготовку собственной партии", "disable_owned"),
             ("Политика производственного SL1 на старой Fudan…", "legacy_policy"),
             ("Изолировать незавершённую карту…", "quarantine"),
         ):

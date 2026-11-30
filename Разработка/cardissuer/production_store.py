@@ -12,6 +12,7 @@ LEGACY_FUDAN_BATCH = "LEGACY_FUDAN_BATCH"
 CLEAN_MIFARE_1K = "CLEAN_MIFARE_1K"
 MAGIC_GEN1A_TEST = "MAGIC_GEN1A_TEST"
 VULNERABLE_CLASSIC_1K = "VULNERABLE_CLASSIC_1K"
+OWNED_STOCK_REPREPARE = "OWNED_STOCK_REPREPARE"
 PRODUCTION_ACL = "0870FF"
 PRODUCTION_GPB = "69"
 CLEAN_FINGERPRINTS = frozenset({"NXP MIFARE Classic 1K"})
@@ -29,6 +30,8 @@ def _new_state() -> dict:
         "clean": {"enabled": False, "fingerprints": []},
         "magic_test": {"enabled": False, "template": None, "sl1": None},
         "vulnerable": {"sl1": None},
+        "owned_stock": {"enabled": False, "fingerprint": None, "allowed_data": {},
+                        "weak": False},
         "trial": None,
         "cards": {},
     }
@@ -50,6 +53,8 @@ class ProductionStore:
             data.setdefault("magic_test", {"enabled": False, "template": None})
             data["magic_test"].setdefault("sl1", None)
             data.setdefault("vulnerable", {"sl1": None})
+            data.setdefault("owned_stock", {"enabled": False, "fingerprint": None,
+                                            "allowed_data": {}, "weak": False})
             data["legacy"].setdefault("production_sl1_allowed", False)
             data.setdefault("trial", None)
             return data
@@ -96,7 +101,8 @@ class ProductionStore:
         if magic and (not state["magic_test"]["enabled"] or
                       len(state["magic_test"]["template"] or {}) != 63):
             return ["Не сохранён полный эталон собственной партии Magic Gen1a."]
-        weak = profile == VULNERABLE_CLASSIC_1K
+        weak = (profile == VULNERABLE_CLASSIC_1K or
+                profile == OWNED_STOCK_REPREPARE and state["owned_stock"]["weak"])
         sl1 = (state["magic_test"]["sl1"] if magic else
                state["vulnerable"]["sl1"] if weak else state["sl1"])
         if sl1 is None:
@@ -115,6 +121,37 @@ class ProductionStore:
             if state["sl1"] and key == state["sl1"]["key"]:
                 return ["SL1 уязвимых карт совпадает с производственным; выпуск запрещён."]
         return []
+
+    def configure_owned_stock(self, fingerprint: str, blocks: dict[int, str],
+                              *, weak: bool) -> None:
+        """Pin one owned stock pattern, never individual UIDs or unknown active keys."""
+        fingerprint = fingerprint.strip()
+        if not fingerprint or len(fingerprint) > 100 or not blocks:
+            raise IssuerError("Для партии нужны подтверждённый тип и непустые известные блоки.")
+        if fingerprint.lower().startswith(("fudan ", "magic ")) and not weak:
+            raise IssuerError("Для уязвимой партии обязателен отдельный SL1.")
+        allowed = {}
+        for block, value in blocks.items():
+            if block not in range(1, 64) or block % 4 == 3:
+                raise IssuerError("В эталон собственной партии попал недопустимый блок.")
+            value = hex_field(value, 32, "Исходный блок партии")
+            if value == "00" * 16:
+                raise IssuerError("В эталон собственной партии попал пустой блок.")
+            allowed[str(block)] = value
+        with self._lock:
+            state = self.snapshot()
+            if any(card["status"] in {"PENDING", "PARTIAL"}
+                   for card in state["cards"].values()):
+                raise IssuerError("Нельзя менять политику при незавершённой выдаче.")
+            state["owned_stock"] = {"enabled": True, "fingerprint": fingerprint,
+                                    "allowed_data": allowed, "weak": bool(weak)}
+            self._save(state)
+
+    def disable_owned_stock(self) -> None:
+        with self._lock:
+            state = self.snapshot()
+            state["owned_stock"]["enabled"] = False
+            self._save(state)
 
     def configure_vulnerable_sl1(self, kind: str, key: str, version: str) -> None:
         """One panel key for weak Classic media; no per-vendor or per-UID enrollment."""
@@ -160,7 +197,8 @@ class ProductionStore:
             raise IssuerError(" ".join(missing))
         state = self.snapshot()
         return (state["magic_test"]["sl1"] if profile == MAGIC_GEN1A_TEST else
-                state["vulnerable"]["sl1"] if profile == VULNERABLE_CLASSIC_1K else state["sl1"])
+                state["vulnerable"]["sl1"] if profile == VULNERABLE_CLASSIC_1K or
+                profile == OWNED_STOCK_REPREPARE and state["owned_stock"]["weak"] else state["sl1"])
 
     def pending_trial_uid(self) -> str | None:
         state = self.snapshot()
@@ -316,7 +354,8 @@ class ProductionStore:
         with self._lock:
             state = self.snapshot()
             if self.auto_readiness(profile) or profile not in (LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K,
-                                                         MAGIC_GEN1A_TEST, VULNERABLE_CLASSIC_1K):
+                                                         MAGIC_GEN1A_TEST, VULNERABLE_CLASSIC_1K,
+                                                         OWNED_STOCK_REPREPARE):
                 raise IssuerError("Профиль выпуска не готов.")
             if uid in state["cards"]:
                 raise IssuerError("Карта уже проходила выпуск.")
@@ -325,12 +364,18 @@ class ProductionStore:
                 raise IssuerError("Эталон старой партии не настроен.")
             if profile == LEGACY_FUDAN_BATCH and not state["legacy"]["production_sl1_allowed"]:
                 raise IssuerError("Производственный SL1 на уязвимой Fudan не разрешён политикой.")
+            if profile == OWNED_STOCK_REPREPARE and (
+                    not state["owned_stock"]["enabled"] or
+                    fingerprint != state["owned_stock"]["fingerprint"] or
+                    not state["owned_stock"]["allowed_data"]):
+                raise IssuerError("Политика собственной партии не совпадает с картой.")
             if profile == MAGIC_GEN1A_TEST and (
                     fingerprint != "Magic Gen1a (Iceman)" or not state["magic_test"]["enabled"]
                     or not state["magic_test"]["template"]):
                 raise IssuerError("Эталон собственной тестовой партии Magic Gen1a не подтверждён.")
             sl1 = (state["magic_test"]["sl1"] if profile == MAGIC_GEN1A_TEST else
-                   state["vulnerable"]["sl1"] if profile == VULNERABLE_CLASSIC_1K else state["sl1"])
+                   state["vulnerable"]["sl1"] if profile == VULNERABLE_CLASSIC_1K or
+                   profile == OWNED_STOCK_REPREPARE and state["owned_stock"]["weak"] else state["sl1"])
             used = {sl1["key"], "FFFFFFFFFFFF", "000000000000"}
             pairs = []
             for sector in range(16):

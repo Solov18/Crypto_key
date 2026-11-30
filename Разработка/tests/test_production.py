@@ -14,6 +14,7 @@ from cardissuer.model import AuthFailure, Card, IssuerError, Settings, ZERO
 from cardissuer.production import ProductionIssuer
 from cardissuer.issuance_report import report_from_issue
 from cardissuer.production_store import (CLEAN_MIFARE_1K, LEGACY_FUDAN_BATCH,
+                                         OWNED_STOCK_REPREPARE,
                                          VULNERABLE_CLASSIC_1K, ProductionStore)
 from cardissuer.reader import CardIdentity, ReadDenied
 
@@ -45,6 +46,18 @@ class FakeReader:
     def read_sector(self, sector, kind, key):
         assert kind == "A" and key == self.settings.factory_a
         return {n: self.blocks[n] for n in range(sector * 4, sector * 4 + 4)}
+
+    def read_source_trailers(self, card, source_keys):
+        if card != self.card or len(source_keys) != 16:
+            raise IssuerError("source card changed")
+        confirmed = {}
+        for sector, (key_a, key_b) in enumerate(source_keys):
+            trailer = self.blocks[sector * 4 + 3]
+            if key_a != trailer[:12] or key_b != trailer[20:]:
+                raise AuthFailure("source key rejected")
+            confirmed[sector] = ("000000000000" + trailer[12:],
+                                 "000000000000" + trailer[12:])
+        return confirmed
 
     def read_block(self, block, kind, key):
         sector = block // 4
@@ -456,6 +469,49 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(result.profile, VULNERABLE_CLASSIC_1K)
         self.assertEqual(result.hardware_reason, "FUDAN_RISK")
         self.assertEqual(len(self.reader.writes), 16)
+
+    def test_known_data_is_preserved_without_batch_enrollment(self):
+        self.reader.inspect_identity = lambda card: CardIdentity("Fudan FM11RF08S 0490", False, False)
+        self.store.configure_vulnerable_sl1("A", "C0DE00000008", "weak-test")
+        self.reader.blocks.update(self.settings.sector1_blocks)
+        source_data = {block: self.reader.blocks[block] for block in (4, 5)}
+        result = self.issuer.issue(self.reader.card)
+        self.assertEqual(result.profile, VULNERABLE_CLASSIC_1K)
+        self.assertEqual(result.preserved_data_blocks, (4, 5))
+        self.assertEqual(self.reader.writes, list(range(3, 64, 4)))
+        self.assertEqual({block: self.reader.blocks[block] for block in (4, 5)}, source_data)
+        report = report_from_issue(result)
+        self.assertIn("физически не читались", report.reason)
+        self.assertIn("не проверено", report.sectors[1].blocks[0].access)
+        self.assertEqual(self.reader.blocks[55][:12], "C0DE00000008")
+
+    def test_incomplete_known_data_or_wrong_source_b_rejected_before_write(self):
+        self.reader.fudan = False
+        self.reader.blocks[4] = self.settings.sector1_blocks[4]
+        with self.assertRaises(IssuerError):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(self.reader.writes, [])
+        self.reader.blocks[5] = self.settings.sector1_blocks[5]
+        self.reader.blocks[7] = self.settings.factory_a + "FF078069" + "C0DE00000007"
+        with self.assertRaises(IssuerError):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(self.reader.writes, [])
+
+    def test_explicit_owned_stock_policy_clears_matching_data_for_new_uid(self):
+        self.reader.inspect_identity = lambda card: CardIdentity("Fudan FM11RF08S 0490", False, False)
+        self.store.configure_vulnerable_sl1("A", "C0DE00000008", "weak-test")
+        self.reader.read_profile_image = lambda card, key, progress=None: dict(self.reader.blocks)
+        self.reader.blocks[4] = "AB" * 16
+        self.reader.blocks[5] = "CD" * 16
+        fingerprint, count = self.issuer.capture_owned_stock(self.reader.card)
+        self.assertEqual((fingerprint, count), ("Fudan FM11RF08S 0490", 2))
+        self.reader.card = Card("12345678", "0400", "08")
+        self.reader.blocks[0] = "12345678880400C8A1B2C3D4E5F607"
+        result = self.issuer.issue(self.reader.card)
+        self.assertEqual(result.profile, OWNED_STOCK_REPREPARE)
+        self.assertEqual(self.reader.writes, [4, 5, *range(3, 64, 4)])
+        self.assertEqual((self.reader.blocks[4], self.reader.blocks[5]), (ZERO, ZERO))
+        self.assertEqual(result.preserved_data_blocks, ())
 
     def test_unlisted_classic_with_unknown_data_is_not_cleared(self):
         self.reader.fudan = False

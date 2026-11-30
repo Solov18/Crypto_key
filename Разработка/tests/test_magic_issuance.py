@@ -43,6 +43,17 @@ class MagicReader(FakeReader):
     def read_magic_block(self, card, block):
         return self.blocks[block]
 
+    def read_source_trailers(self, card, source_keys):
+        confirmed = {}
+        for sector, (key_a, key_b) in enumerate(source_keys):
+            trailer = sector * 4 + 3
+            try:
+                confirmed[sector] = (self.read_block(trailer, "A", key_a),
+                                     self.read_block(trailer, "B", key_b))
+            except IssuerError as exc:
+                raise IssuerError(f"исходный Key A/B сектора {sector} не подтверждён") from exc
+        return confirmed
+
     def read_block(self, block, kind, key):
         if block == 0 and self.blocks[3][12:20] == "0870FF69":
             return self.blocks[0]
@@ -110,7 +121,7 @@ class MagicIssuanceTests(unittest.TestCase):
             return original_read(block, kind, key)
 
         self.reader.read_block = reject_candidate
-        with self.assertRaisesRegex(IssuerError, "исходный Key A сектора 0"):
+        with self.assertRaisesRegex(IssuerError, "исходные ключи|исходный Key A/B"):
             self.issuer.issue(self.reader.card)
         self.assertEqual(self.reader.writes, [])
 

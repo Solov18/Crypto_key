@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from .ledger import IssuanceRepository
 from .model import AuthFailure, Cancelled, Card, ConnectionFailure, FACTORY_ACL, IssuerError, Settings, ZERO
-from .production_store import CLEAN_MIFARE_1K, LEGACY_FUDAN_BATCH, MAGIC_GEN1A_TEST, VULNERABLE_CLASSIC_1K, ProductionStore
+from .production_store import CLEAN_MIFARE_1K, LEGACY_FUDAN_BATCH, MAGIC_GEN1A_TEST, VULNERABLE_CLASSIC_1K, OWNED_STOCK_REPREPARE, ProductionStore
 from .reader import CardIdentity, MagicIdentity, ProxmarkReader, ReadDenied
 from .rfid_adapters import MagicGen1aAdapter
 from .timing import CardTiming
@@ -30,6 +30,7 @@ class IssueResult:
     hardware_reason: str = ""
     sectors: tuple[IssueSectorProof, ...] = ()
     block0_data: str | None = None
+    preserved_data_blocks: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -47,7 +48,7 @@ class IssueSectorProof:
     key_b: str
     acl: str
     gpb: str
-    empty_data_blocks: tuple[int, ...]
+    data_blocks: tuple[int, ...]
     denied_data_blocks: tuple[int, ...]
     factory_keys_rejected: bool
 
@@ -225,10 +226,23 @@ class ProductionIssuer:
         elif profile == VULNERABLE_CLASSIC_1K:
             if not (identity.has_backdoor or identity.fingerprint.lower().startswith("fudan ")):
                 raise IssuerError("Уязвимый тип карты не подтверждён для записи Classic 1K.")
+        elif profile == OWNED_STOCK_REPREPARE:
+            policy = state["owned_stock"]
+            if (not policy["enabled"] or identity.fingerprint != policy["fingerprint"] or
+                    (identity.has_backdoor or isinstance(identity, MagicIdentity) or
+                     identity.fingerprint.lower().startswith("fudan ")) != policy["weak"]):
+                raise IssuerError("Карта не соответствует активной политике собственной партии.")
         else:
             raise IssuerError("Неизвестный профиль выпуска.")
 
-        allowed = state["legacy"]["allowed_data"] if profile == LEGACY_FUDAN_BATCH else {}
+        known = {str(block): value for block, value in self.settings.sector1_blocks.items()
+                 if value != ZERO}
+        if not known:
+            known = {block: value for block, value in state["legacy"]["allowed_data"].items()
+                     if value != ZERO}
+        allowed = (state["legacy"]["allowed_data"] if profile == LEGACY_FUDAN_BATCH else
+                   state["owned_stock"]["allowed_data"] if profile == OWNED_STOCK_REPREPARE else
+                   known)
         manufacturer = None
         legacy_markers = {int(block) for block, value in allowed.items() if value != ZERO}
         observed_markers: set[int] = set()
@@ -239,6 +253,7 @@ class ProductionIssuer:
                                sector + 1, phase,
                                f"Проверено исходное состояние сектора {sector + 1}/16"))
                  if callable(bulk_read) else None)
+        observed_image: dict[int, str] = {}
         if image is not None:
             self._mark(f"{phase.lower()}_profile_comparison")
         for sector in range(16):
@@ -248,6 +263,7 @@ class ProductionIssuer:
             rows = ({block: image[block] for block in range(sector * 4, sector * 4 + 4)}
                     if image is not None else
                     self.reader.read_sector(sector, "A", self.settings.factory_a))
+            observed_image.update(rows)
             if image is None:
                 self._guard(card)
             trailer = rows[sector * 4 + 3]
@@ -266,10 +282,57 @@ class ProductionIssuer:
         if not manufacturer.startswith(card.uid):
             raise IssuerError("Заводской блок 0 не соответствует UID карты.")
         block0_hash = hashlib.sha256(bytes.fromhex(manufacturer)).hexdigest()
-        if profile == LEGACY_FUDAN_BATCH and observed_markers != legacy_markers:
-            raise IssuerError("Исходные данные партии Fudan неполные или отличаются; карта не допущена.")
-        self._last_factory_image = image
+        if profile in {LEGACY_FUDAN_BATCH, OWNED_STOCK_REPREPARE} and observed_markers != legacy_markers:
+            raise IssuerError("Известные исходные данные партии неполные или отличаются; карта не допущена.")
+        if profile in {CLEAN_MIFARE_1K, VULNERABLE_CLASSIC_1K} and observed_markers and observed_markers != legacy_markers:
+            raise IssuerError("Известные данные представлены не полностью; карта может использоваться.")
+        if phase == "PREFLIGHT":
+            self._confirm_factory_keys(card)
+        self._last_factory_image = observed_image
         return block0_hash
+
+    def _confirm_factory_keys(self, card: Card) -> None:
+        """A stock policy never treats trailer bytes as proof of Key B authentication."""
+        authenticate = getattr(self.reader, "read_source_trailers", None)
+        if not callable(authenticate):
+            raise IssuerError("Iceman не поддерживает проверку обоих исходных ключей; переподготовка запрещена.")
+        try:
+            confirmed = authenticate(card, tuple(
+                (self.settings.factory_a, self.settings.factory_b) for _ in range(16)))
+        except IssuerError as exc:
+            raise IssuerError("Не удалось подтвердить исходные Key A и Key B всех 16 секторов.") from exc
+        if set(confirmed) != set(range(16)) or any(
+                len(pair) != 2 or any(value[12:20] != FACTORY_ACL + "69" for value in pair)
+                for pair in confirmed.values()):
+            raise IssuerError("Исходные ключи или ACL партии подтверждены не полностью.")
+
+    def capture_owned_stock(self, card: Card) -> tuple[str, int]:
+        """Read-only enrollment of one owned batch pattern, without UID registration."""
+        self._guard(card)
+        if self.store.card_status(card.uid) is not None:
+            raise IssuerError("Карта уже есть в истории выдачи; образец должен быть новым.")
+        identity = self._identity(card)
+        if not card.classic_1k or identity.magic_unknown:
+            raise IssuerError("Тип карты для партии не подтверждён как Classic 1K.")
+        read_image = getattr(self.reader, "read_profile_image", None)
+        if not callable(read_image):
+            raise IssuerError("Iceman не поддерживает полное чтение исходной памяти.")
+        image = read_image(card, self.settings.factory_a)
+        if set(image) != set(range(64)) or not image[0].startswith(card.uid):
+            raise IssuerError("Память или UID образца прочитаны не полностью.")
+        if any(image[n][12:20] != FACTORY_ACL + "69" or
+               image[n][20:32] != self.settings.factory_b for n in range(3, 64, 4)):
+            raise IssuerError("Исходные ACL или Key B образца не соответствуют заводскому состоянию.")
+        self._confirm_factory_keys(card)
+        other = read_image(card, self.settings.factory_a)
+        if self._image_difference(image, other):
+            raise IssuerError("Исходная память образца изменилась между проверками.")
+        data = {n: value for n, value in image.items()
+                if n != 0 and n % 4 != 3 and value != ZERO}
+        weak = (identity.has_backdoor or isinstance(identity, MagicIdentity) or
+                identity.fingerprint.lower().startswith("fudan "))
+        self.store.configure_owned_stock(identity.fingerprint, data, weak=weak)
+        return identity.fingerprint, len(data)
 
     def classify(self, card: Card, identity: CardIdentity | None = None,
                  state: dict | None = None) -> tuple[str, str]:
@@ -291,6 +354,15 @@ class ProductionIssuer:
                     if self.trial_uid or "не совпадает с защищённым эталоном" not in str(exc):
                         raise
                     template_mismatch = str(exc)
+            owned = state.get("owned_stock") or {}
+            if owned.get("enabled") and owned.get("fingerprint") == identity.fingerprint:
+                try:
+                    return OWNED_STOCK_REPREPARE, self._preflight(
+                        card, identity, OWNED_STOCK_REPREPARE, state)
+                except (Cancelled, ConnectionFailure):
+                    raise
+                except IssuerError as exc:
+                    template_mismatch = (template_mismatch + " " if template_mismatch else "") + str(exc)
             # A new, blank Gen1a can use ordinary Classic commands after the
             # same complete factory-key and block check as other weak media.
             try:
@@ -301,6 +373,9 @@ class ProductionIssuer:
                     raise IssuerError(template_mismatch + " " + str(exc)) from exc
                 raise
         candidates = []
+        owned = state.get("owned_stock") or {}
+        if owned.get("enabled") and owned.get("fingerprint") == identity.fingerprint:
+            candidates.append(OWNED_STOCK_REPREPARE)
         if (identity.fingerprint == state["legacy"]["fingerprint"] and identity.has_backdoor
                 and any(value != ZERO for value in state["legacy"]["allowed_data"].values())):
             candidates.append(LEGACY_FUDAN_BATCH)
@@ -414,6 +489,12 @@ class ProductionIssuer:
         if (profile == VULNERABLE_CLASSIC_1K and
                 not (identity.has_backdoor or identity.fingerprint.lower().startswith("fudan "))):
             raise RecoveryRequired("Аппаратные признаки уязвимой карты изменились.")
+        if profile == OWNED_STOCK_REPREPARE and (
+                not state["owned_stock"]["enabled"] or
+                identity.fingerprint != state["owned_stock"]["fingerprint"] or
+                (identity.has_backdoor or isinstance(identity, MagicIdentity) or
+                 identity.fingerprint.lower().startswith("fudan ")) != state["owned_stock"]["weak"]):
+            raise RecoveryRequired("Политика собственной партии изменилась после прерывания.")
         if (profile == CLEAN_MIFARE_1K and
                 (identity.has_backdoor or identity.magic_unknown or
                  identity.fingerprint.lower().startswith(("fudan ", "magic ")))):
@@ -424,7 +505,8 @@ class ProductionIssuer:
         if saved is None or saved[0] not in {"PENDING", "PARTIAL"}:
             raise RecoveryRequired("Сохранённые индивидуальные ключи недоступны.")
         keys = saved[1]
-        sl1 = (state["vulnerable"]["sl1"] if profile == VULNERABLE_CLASSIC_1K
+        sl1 = (state["vulnerable"]["sl1"] if profile == VULNERABLE_CLASSIC_1K or
+               profile == OWNED_STOCK_REPREPARE and state["owned_stock"]["weak"]
                else state["sl1"])
         if (record.get("version") != sl1["version"] or
                 keys[13][0 if sl1["kind"] == "A" else 1] != sl1["key"]):
@@ -441,8 +523,16 @@ class ProductionIssuer:
         if (not image[0].startswith(card.uid) or
                 hashlib.sha256(bytes.fromhex(image[0])).hexdigest() != record.get("block0_hash")):
             raise RecoveryRequired("UID или блок 0 не совпадает с сохранённой картой.")
-        allowed = state["legacy"]["allowed_data"] if profile == LEGACY_FUDAN_BATCH else {}
+        known = {str(block): value for block, value in self.settings.sector1_blocks.items()
+                 if value != ZERO}
+        if not known:
+            known = {block: value for block, value in state["legacy"]["allowed_data"].items()
+                     if value != ZERO}
+        allowed = (state["legacy"]["allowed_data"] if profile == LEGACY_FUDAN_BATCH else
+                   state["owned_stock"]["allowed_data"] if profile == OWNED_STOCK_REPREPARE else known)
         expected = dict(image)
+        preserve = profile in {CLEAN_MIFARE_1K, VULNERABLE_CLASSIC_1K}
+        observed_known: set[int] = set()
         for block in range(1, 64):
             actual = image[block]
             if block % 4 == 3:
@@ -454,11 +544,18 @@ class ProductionIssuer:
                 raise RecoveryRequired(f"Блок {block}: содержимое не совпадает с эталоном партии "
                                        "или подтверждённой очисткой.")
             elif actual != ZERO:
-                expected[block] = ZERO
+                observed_known.add(block)
+                if not preserve:
+                    expected[block] = ZERO
+        if preserve and observed_known and observed_known != {
+                int(block) for block, value in allowed.items() if value != ZERO}:
+            raise RecoveryRequired("Известные данные представлены не полностью; восстановление запрещено.")
+        if preserve and observed_known:
+            self._confirm_factory_keys(card)
         # The factory image proves that no trailer was changed, even if an
         # earlier process crashed between a write and its SQLite checkpoint.
         for block in range(1, 64):
-            if block % 4 == 3 or image[block] == ZERO:
+            if preserve or block % 4 == 3 or image[block] == ZERO:
                 continue
             if self.stop():
                 raise Cancelled("Операция остановлена до очистки блока.")
@@ -471,7 +568,7 @@ class ProductionIssuer:
         if difference:
             raise RecoveryRequired(f"Память изменилась при восстановлении; "
                                    f"несовпадающие блоки: {difference}.")
-        if any(checked[block] != ZERO for block in range(1, 64) if block % 4 != 3):
+        if not preserve and any(checked[block] != ZERO for block in range(1, 64) if block % 4 != 3):
             raise RecoveryRequired("Данные карты перед записью ключей не пусты.")
         proofs: list[IssueSectorProof] = []
         for sector, (key_a, key_b) in enumerate(keys):
@@ -508,7 +605,8 @@ class ProductionIssuer:
                            "MAGIC_GEN1A" if isinstance(identity, MagicIdentity) else
                            "BACKDOOR" if identity.has_backdoor else
                            "FUDAN_RISK" if profile == VULNERABLE_CLASSIC_1K else
-                           "NONE", tuple(proofs), image[0])
+                           "NONE", tuple(proofs), image[0],
+                           tuple(sorted(observed_known)) if preserve else ())
 
     def verify_issued(self, card: Card) -> IssuedCheck:
         """Read-only check of a registered card against DPAPI and SQLite evidence."""
@@ -608,7 +706,8 @@ class ProductionIssuer:
                     return self._resume_magic(card, operation, state)
                 resumable = (state["cards"].get(card.uid) or {}).get("profile")
                 if status in {"PENDING", "PARTIAL"} and resumable in {
-                        LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K, VULNERABLE_CLASSIC_1K}:
+                        LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K, VULNERABLE_CLASSIC_1K,
+                        OWNED_STOCK_REPREPARE}:
                     reserved = True
                     return self._resume_factory_before_trailers(card, operation, state, resumable)
                 raise RecoveryRequired("Карта имеет незавершённый выпуск. Отложите её для администратора.")
@@ -629,7 +728,12 @@ class ProductionIssuer:
                 self.ledger.profile_version(operation, state["magic_test"]["sl1"]["version"])
             elif profile == VULNERABLE_CLASSIC_1K:
                 self.ledger.profile_version(operation, state["vulnerable"]["sl1"]["version"])
+            elif profile == OWNED_STOCK_REPREPARE:
+                sl1 = (state["vulnerable"]["sl1"] if state["owned_stock"]["weak"] else state["sl1"])
+                self.ledger.profile_version(operation, sl1["version"])
             name = ("старая партия" if profile == LEGACY_FUDAN_BATCH else
+                    "собственная партия с разрешённой очисткой известных данных"
+                    if profile == OWNED_STOCK_REPREPARE else
                     "пустая карта с отдельным SL1" if profile == VULNERABLE_CLASSIC_1K else
                     "тестовая партия Magic Gen1a" if profile == MAGIC_GEN1A_TEST else "чистая карта")
             self.progress(16, "PREFLIGHT", f"Исходное состояние проверено: {name}")
@@ -650,7 +754,8 @@ class ProductionIssuer:
             keys = self.store.reserve(card.uid, profile, identity.fingerprint, block0_hash)
             reserved = True
 
-            # User data is brought to the documented empty profile while still readable.
+            # Preserve compatible known data by default. Clear only under an
+            # explicitly enabled owned-stock or legacy-cleanup policy.
             self._mark("prepare_data")
             bulk_magic = getattr(self.reader, "read_magic_image", None)
             preparation_image = (bulk_magic(card) if profile == MAGIC_GEN1A_TEST and callable(bulk_magic)
@@ -658,13 +763,19 @@ class ProductionIssuer:
             # Keep the captured source immutable. Only a successfully read-back
             # clear may change the expected image used for the final gate.
             expected_after_clear = dict(preparation_image) if preparation_image is not None else None
+            clear_data = profile in {LEGACY_FUDAN_BATCH, OWNED_STOCK_REPREPARE}
+            preserved_data_blocks = tuple(sorted(
+                block for block, value in (preparation_image or {}).items()
+                if block != 0 and block % 4 != 3 and value != ZERO)) if not clear_data else ()
             if profile == MAGIC_GEN1A_TEST and preparation_image is not None:
                 template = state["magic_test"]["template"]
                 if (self._check_magic_block0(card, preparation_image[0]) != block0_hash or
                         any(preparation_image[block] != template[str(block)] for block in range(1, 64))):
                     raise IssuerError("Magic Gen1a: состояние изменилось после резервирования ключей; запись запрещена.")
             for sector in range(16):
-                self.progress(sector, "PREPARING", f"Проверяем и очищаем разрешённые данные сектора {sector + 1}/16")
+                self.progress(sector, "PREPARING", (
+                    f"Проверяем известные данные без очистки сектора {sector + 1}/16" if not clear_data else
+                    f"Проверяем и очищаем разрешённые данные сектора {sector + 1}/16"))
                 if preparation_image is None:
                     self._guard(card)
                 rows = ({block: preparation_image[block] for block in range(sector * 4, sector * 4 + 4)}
@@ -678,6 +789,8 @@ class ProductionIssuer:
                         continue
                     if profile == MAGIC_GEN1A_TEST:
                         raise IssuerError(f"Magic Gen1a: блок {block} содержит данные; запись запрещена.")
+                    if not clear_data:
+                        continue
                     fast_clear = getattr(self.reader, "clear_known_profile_block", None)
                     if callable(fast_clear):
                         if self.stop():
@@ -733,7 +846,8 @@ class ProductionIssuer:
                         if checked_image is not None else
                         self.reader.read_magic_sector(card, sector) if profile == MAGIC_GEN1A_TEST else
                         self.reader.read_sector(sector, "A", self.settings.factory_a))
-                if any(rows[block] != ZERO for block in range(sector * 4, sector * 4 + 3) if block != 0):
+                if clear_data and any(rows[block] != ZERO for block in range(
+                        sector * 4, sector * 4 + 3) if block != 0):
                     raise IssuerError(f"Сектор {sector}: данные перед установкой ACL не подтверждены.")
                 if checked_image is None:
                     self._guard(card)
@@ -801,7 +915,7 @@ class ProductionIssuer:
                                "BACKDOOR" if identity.has_backdoor else
                                "FUDAN_RISK" if profile == VULNERABLE_CLASSIC_1K else
                                "MAGIC_UNKNOWN" if identity.magic_unknown else "",
-                               tuple(proofs), block0_data)
+                               tuple(proofs), block0_data, preserved_data_blocks)
         except Exception as exc:
             if reserved and self.store.card_status(card.uid) != "ISSUED":
                 try:
