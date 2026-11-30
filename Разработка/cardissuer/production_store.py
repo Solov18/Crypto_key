@@ -350,8 +350,17 @@ class ProductionStore:
             raise IssuerError("Ключи карты в защищённом хранилище повреждены.") from None
         return status, validated
 
-    def reserve(self, uid: str, profile: str, fingerprint: str, block0_hash: str) -> tuple[tuple[str, str], ...]:
+    def reserve(self, uid: str, profile: str, fingerprint: str, block0_hash: str,
+                *, source_hashes: dict[int, str] | None = None,
+                data_policy: str = "preserve") -> tuple[tuple[str, str], ...]:
         with self._lock:
+            if data_policy not in {"preserve", "legacy_clear"}:
+                raise IssuerError("Неизвестная политика исходных данных.")
+            if source_hashes is not None and (set(source_hashes) != {
+                    block for block in range(1, 64) if block % 4 != 3} or any(
+                    len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value)
+                    for value in source_hashes.values())):
+                raise IssuerError("Контрольные суммы исходных данных неполны.")
             state = self.snapshot()
             if self.auto_readiness(profile) or profile not in (LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K,
                                                          MAGIC_GEN1A_TEST, VULNERABLE_CLASSIC_1K,
@@ -393,7 +402,10 @@ class ProductionStore:
                 pairs.append(tuple(values))
             state["cards"][uid] = {"status": "PENDING", "profile": profile,
                                    "fingerprint": fingerprint, "block0_hash": block0_hash,
-                                   "keys": pairs, "version": sl1["version"]}
+                                   "keys": pairs, "version": sl1["version"],
+                                   "source_hashes": {str(block): digest for block, digest in
+                                                     (source_hashes or {}).items()},
+                                   "data_policy": data_policy}
             self._save(state)
             return tuple(pairs)
 

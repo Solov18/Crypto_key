@@ -491,13 +491,29 @@ class ProductionTests(unittest.TestCase):
         with self.assertRaises(IssuerError):
             self.issuer.issue(self.reader.card)
         self.assertEqual(self.reader.writes, [])
+
+    def test_preserved_data_change_before_trailers_rejected_without_write(self):
+        self.reader.fudan = False
+        self.reader.blocks.update(self.settings.sector1_blocks)
+        scans = 0
+        def image(card, key, progress=None):
+            nonlocal scans
+            scans += 1
+            if scans == 3:
+                self.reader.blocks[4] = "EF" * 16
+            return dict(self.reader.blocks)
+        self.reader.read_profile_image = image
+        with self.assertRaisesRegex(IssuerError, "несовпадающие блоки: 4"):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(self.reader.writes, [])
+        self.assertEqual(self.store.card_status(self.reader.card.uid), "PARTIAL")
         self.reader.blocks[5] = self.settings.sector1_blocks[5]
         self.reader.blocks[7] = self.settings.factory_a + "FF078069" + "C0DE00000007"
         with self.assertRaises(IssuerError):
             self.issuer.issue(self.reader.card)
         self.assertEqual(self.reader.writes, [])
 
-    def test_explicit_owned_stock_policy_clears_matching_data_for_new_uid(self):
+    def test_owned_stock_policy_preserves_matching_data_for_new_uid(self):
         self.reader.inspect_identity = lambda card: CardIdentity("Fudan FM11RF08S 0490", False, False)
         self.store.configure_vulnerable_sl1("A", "C0DE00000008", "weak-test")
         self.reader.read_profile_image = lambda card, key, progress=None: dict(self.reader.blocks)
@@ -509,9 +525,63 @@ class ProductionTests(unittest.TestCase):
         self.reader.blocks[0] = "12345678880400C8A1B2C3D4E5F607"
         result = self.issuer.issue(self.reader.card)
         self.assertEqual(result.profile, OWNED_STOCK_REPREPARE)
-        self.assertEqual(self.reader.writes, [4, 5, *range(3, 64, 4)])
-        self.assertEqual((self.reader.blocks[4], self.reader.blocks[5]), (ZERO, ZERO))
-        self.assertEqual(result.preserved_data_blocks, ())
+        self.assertEqual(self.reader.writes, list(range(3, 64, 4)))
+        self.assertEqual((self.reader.blocks[4], self.reader.blocks[5]), ("AB" * 16, "CD" * 16))
+        self.assertEqual(result.preserved_data_blocks, (4, 5))
+        saved = ProductionStore(self.store.path).snapshot()["cards"][self.reader.card.uid]
+        self.assertEqual(saved["data_policy"], "preserve")
+        self.assertEqual(len(saved["source_hashes"]), 47)
+        self.assertEqual(saved["source_hashes"]["4"], hashlib.sha256(bytes.fromhex("AB" * 16)).hexdigest())
+
+    def test_owned_stock_partial_resumes_without_data_write(self):
+        self.reader.inspect_identity = lambda card: CardIdentity("Fudan FM11RF08S 0490", False, False)
+        self.store.configure_vulnerable_sl1("A", "C0DE00000008", "weak-test")
+        self.reader.read_profile_image = lambda card, key, progress=None: dict(self.reader.blocks)
+        self.reader.blocks[4] = "AB" * 16
+        self.reader.blocks[5] = "CD" * 16
+        self.issuer.capture_owned_stock(self.reader.card)
+        self.reader.fail_after = 0
+        with self.assertRaises(IssuerError):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(self.store.card_status(self.reader.card.uid), "PARTIAL")
+        self.assertEqual(self.reader.writes, [])
+        self.reader.fail_after = None
+        resumed = self.issuer.issue(self.reader.card)
+        self.assertEqual(resumed.preserved_data_blocks, (4, 5))
+        self.assertEqual(self.reader.writes, list(range(3, 64, 4)))
+        self.assertEqual((self.reader.blocks[4], self.reader.blocks[5]), ("AB" * 16, "CD" * 16))
+
+    def test_owned_stock_partial_rejects_changed_source_hash(self):
+        self.reader.inspect_identity = lambda card: CardIdentity("Fudan FM11RF08S 0490", False, False)
+        self.store.configure_vulnerable_sl1("A", "C0DE00000008", "weak-test")
+        self.reader.read_profile_image = lambda card, key, progress=None: dict(self.reader.blocks)
+        self.reader.blocks[4] = "AB" * 16
+        self.issuer.capture_owned_stock(self.reader.card)
+        self.reader.fail_after = 0
+        with self.assertRaises(IssuerError):
+            self.issuer.issue(self.reader.card)
+        self.reader.fail_after = None
+        self.reader.blocks[4] = "AC" * 16
+        with self.assertRaisesRegex(IssuerError, "Блок 4"):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(self.reader.writes, [])
+
+    def test_old_owned_cleanup_partial_is_not_retried_automatically(self):
+        self.reader.inspect_identity = lambda card: CardIdentity("Fudan FM11RF08S 0490", False, False)
+        self.store.configure_vulnerable_sl1("A", "C0DE00000008", "weak-test")
+        self.reader.read_profile_image = lambda card, key, progress=None: dict(self.reader.blocks)
+        self.reader.blocks[4] = "AB" * 16
+        self.issuer.capture_owned_stock(self.reader.card)
+        self.reader.fail_after = 0
+        with self.assertRaises(IssuerError):
+            self.issuer.issue(self.reader.card)
+        state = self.store.snapshot()
+        state["cards"][self.reader.card.uid].pop("data_policy")
+        self.store._save(state)
+        self.reader.fail_after = None
+        with self.assertRaisesRegex(IssuerError, "старой политикой очистки"):
+            self.issuer.issue(self.reader.card)
+        self.assertEqual(self.reader.writes, [])
 
     def test_unlisted_classic_with_unknown_data_is_not_cleared(self):
         self.reader.fudan = False

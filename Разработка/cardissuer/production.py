@@ -209,6 +209,7 @@ class ProductionIssuer:
             if (card.uid != self.trial_uid or trial.get("uid") != card.uid or
                     trial.get("block0_hash") != block0_hash):
                 raise IssuerError("Тестовая карта или блок 0 не совпадает с закреплённым эталоном; запись запрещена.")
+        self._last_factory_image = image
         return block0_hash
 
     def _preflight(self, card: Card, identity: CardIdentity, profile: str, state: dict,
@@ -469,12 +470,15 @@ class ProductionIssuer:
 
     def _resume_factory_before_trailers(self, card: Card, operation: str, state: dict,
                                         profile: str) -> IssueResult:
-        """Resume a documented clear or blank card only while factory trailers remain intact.
+        """Resume only while factory trailers and saved source evidence remain intact.
 
         A card with even one changed/unknown trailer is deliberately left for
         manual recovery. This path never generates another set of keys.
         """
         record = state["cards"].get(card.uid) or {}
+        if profile == OWNED_STOCK_REPREPARE and record.get("data_policy") != "preserve":
+            raise RecoveryRequired("Незавершённая карта создана старой политикой очистки. "
+                                   "Автоматическая запись данных запрещена; отложите карту для разбора.")
         if profile == LEGACY_FUDAN_BATCH and not state["legacy"]["production_sl1_allowed"]:
             raise RecoveryRequired("Продолжение с производственным SL1 на Fudan требует "
                                    "явного разрешения политики в настройках.")
@@ -531,7 +535,9 @@ class ProductionIssuer:
         allowed = (state["legacy"]["allowed_data"] if profile == LEGACY_FUDAN_BATCH else
                    state["owned_stock"]["allowed_data"] if profile == OWNED_STOCK_REPREPARE else known)
         expected = dict(image)
-        preserve = profile in {CLEAN_MIFARE_1K, VULNERABLE_CLASSIC_1K}
+        preserve = record.get("data_policy", "legacy_clear" if profile == LEGACY_FUDAN_BATCH
+                              else "preserve") == "preserve"
+        saved_hashes = record.get("source_hashes") or {}
         observed_known: set[int] = set()
         for block in range(1, 64):
             actual = image[block]
@@ -547,10 +553,14 @@ class ProductionIssuer:
                 observed_known.add(block)
                 if not preserve:
                     expected[block] = ZERO
+            if preserve and block % 4 != 3 and saved_hashes:
+                digest = hashlib.sha256(bytes.fromhex(actual)).hexdigest()
+                if digest != saved_hashes.get(str(block)):
+                    raise RecoveryRequired(f"Блок {block}: исходные данные изменились после прерывания.")
         if preserve and observed_known and observed_known != {
                 int(block) for block, value in allowed.items() if value != ZERO}:
             raise RecoveryRequired("Известные данные представлены не полностью; восстановление запрещено.")
-        if preserve and observed_known:
+        if preserve:
             self._confirm_factory_keys(card)
         # The factory image proves that no trailer was changed, even if an
         # earlier process crashed between a write and its SQLite checkpoint.
@@ -751,11 +761,19 @@ class ProductionIssuer:
                 raise IssuerError("Блок 0 изменился перед записью.")
             self.progress(0, "RESERVING", "Готовим индивидуальные ключи для этой карты")
             self._mark("dpapi_reserve")
-            keys = self.store.reserve(card.uid, profile, identity.fingerprint, block0_hash)
+            source_image = self._last_factory_image
+            if source_image is None or set(source_image) != set(range(64)):
+                raise IssuerError("Исходные блоки не прочитаны полностью; запись запрещена.")
+            source_hashes = {block: hashlib.sha256(bytes.fromhex(source_image[block])).hexdigest()
+                             for block in range(1, 64) if block % 4 != 3}
+            keys = self.store.reserve(
+                card.uid, profile, identity.fingerprint, block0_hash,
+                source_hashes=source_hashes,
+                data_policy="legacy_clear" if profile == LEGACY_FUDAN_BATCH else "preserve")
             reserved = True
 
-            # Preserve compatible known data by default. Clear only under an
-            # explicitly enabled owned-stock or legacy-cleanup policy.
+            # Preserve known data. Only the explicitly enabled legacy cleanup
+            # path writes data blocks; owned-stock issuance changes trailers.
             self._mark("prepare_data")
             bulk_magic = getattr(self.reader, "read_magic_image", None)
             preparation_image = (bulk_magic(card) if profile == MAGIC_GEN1A_TEST and callable(bulk_magic)
@@ -763,7 +781,7 @@ class ProductionIssuer:
             # Keep the captured source immutable. Only a successfully read-back
             # clear may change the expected image used for the final gate.
             expected_after_clear = dict(preparation_image) if preparation_image is not None else None
-            clear_data = profile in {LEGACY_FUDAN_BATCH, OWNED_STOCK_REPREPARE}
+            clear_data = profile == LEGACY_FUDAN_BATCH
             preserved_data_blocks = tuple(sorted(
                 block for block, value in (preparation_image or {}).items()
                 if block != 0 and block % 4 != 3 and value != ZERO)) if not clear_data else ()

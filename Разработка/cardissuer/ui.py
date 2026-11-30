@@ -44,7 +44,7 @@ PROFILE_NAMES = {
     CLEAN_MIFARE_1K: "Новые чистые карты",
     MAGIC_GEN1A_TEST: "Собственные тестовые Magic Gen1a",
     VULNERABLE_CLASSIC_1K: "Classic 1K с отдельным SL1",
-    OWNED_STOCK_REPREPARE: "Собственные заготовки · известные данные очищены",
+    OWNED_STOCK_REPREPARE: "Собственные заготовки · исходные данные сохранены",
 }
 
 
@@ -686,7 +686,7 @@ class Window:
             elif action == "admin_owned":
                 fingerprint, blocks = payload
                 self.status.set(f"Политика собственных заготовок включена для {fingerprint}: "
-                                f"{blocks} известных блоков будут очищаться после проверки. "
+                                f"{blocks} известных блоков будут сохранены после проверки. "
                                 "До записи каждый ключ проверяется отдельно.")
             elif action in {"scan", "issue", "lock"}:
                 self._show_report(payload)
@@ -1618,8 +1618,8 @@ class Window:
         owned = state["owned_stock"]
         ttk.Label(frame, text=(
             f"Собственные заготовки: {owned['fingerprint']}, известных блоков "
-            f"{len(owned['allowed_data'])}; очистка разрешена" if owned["enabled"] else
-            "Собственные заготовки: переподготовка отключена"),
+            f"{len(owned['allowed_data'])}; данные сохраняются" if owned["enabled"] else
+            "Собственные заготовки: отдельная политика отключена"),
             wraplength=440).pack(anchor="w", pady=(0, 8))
         magic_config = state.get("magic_test") or {}
         ttk.Label(frame, text=("Magic Gen1a: эталон собственной тестовой партии сохранён"
@@ -1662,9 +1662,9 @@ class Window:
                         raise IssuerError("Сначала подключите Proxmark3 и приложите образец собственной партии.")
                     if not messagebox.askyesno(
                             "Собственные заготовки",
-                            "Включить переподготовку только собственной новой партии? Программа "
+                            "Включить политику только для собственной новой партии? Программа "
                             "запомнит тип и данные приложенного образца без его UID. При выдаче "
-                            "она будет очищать совпадающие известные блоки до смены ключей и ACL. "
+                            "она сохранит совпадающие известные блоки и изменит только ключи и ACL. "
                             "После смены ACL старые приложения утратят доступ к этим данным. "
                             "Не используйте действующий ключ как образец.", parent=self.root):
                         return
@@ -1676,7 +1676,7 @@ class Window:
                     self._start("admin_owned", capture_owned)
                 elif action == "disable_owned":
                     store.disable_owned_stock()
-                    self.status.set("Политика переподготовки собственных заготовок отключена.")
+                    self.status.set("Политика собственных заготовок отключена.")
                 elif action == "quarantine":
                     uid = simpledialog.askstring("Изоляция карты", "UID незавершённой карты:", parent=self.root)
                     if uid is None:
@@ -1725,8 +1725,8 @@ class Window:
             ("Задать эталон блоков 4 и 5…", "manual"),
             ("Подтвердить тип чистой карты со считывателя", "clean"),
             ("Сохранить эталон собственной тестовой Magic Gen1a", "magic"),
-            ("Разрешить переподготовку собственной партии по образцу…", "owned"),
-            ("Отключить переподготовку собственной партии", "disable_owned"),
+            ("Разрешить сохранение данных собственной партии по образцу…", "owned"),
+            ("Отключить политику собственной партии", "disable_owned"),
             ("Политика производственного SL1 на старой Fudan…", "legacy_policy"),
             ("Изолировать незавершённую карту…", "quarantine"),
         ):
