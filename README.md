@@ -1,1 +1,23 @@
-# Crypto_key
+# Dtel Card Issuer
+
+Исходный код программы выдачи и диагностики RFID-карт через Proxmark3/Iceman.
+Основной код, тесты и скрипт сборки находятся в [Разработка](Разработка).
+
+## Разработка
+
+Требуется Windows и Python 3.12. Из папки `Разработка`:
+
+```powershell
+python -m venv .build-venv
+.\.build-venv\Scripts\python.exe -m pip install -r requirements-build.txt
+.\.build-venv\Scripts\python.exe -m unittest discover -s tests -q
+```
+
+Скрипт `Build-Windows.ps1 -VerifyOnly` собирает отдельный проверочный комплект.
+Для работы с оборудованием локально нужен совместимый клиент Iceman в
+`Разработка/Proxmark3/client`; клиент и собранные EXE в репозиторий не входят.
+
+`config.example.json`, `demo.config.json` и `verify.config.json` содержат только
+демонстрационные настройки. Рабочие `config.json`, DPAPI-хранилища, SQLite,
+журналы, дампы карт и резервные копии не публикуются. Не используйте
+демонстрационные ключи для реальной выдачи.
