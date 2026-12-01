@@ -16,8 +16,11 @@ class DiscoveryTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         root = Path(__file__).resolve().parents[1]
+        client = Path(self.temp.name) / "Proxmark3" / "client" / "proxmark3.exe"
+        client.parent.mkdir(parents=True)
+        client.touch()
         self.settings = replace(Settings.load(root / "demo.config.json"),
-                                executable=root / "Proxmark3" / "client" / "proxmark3.exe")
+                                executable=client)
 
     def _reader(self, ports):
         discovery = DeviceDiscovery(Path(self.temp.name) / "last.json",

@@ -42,11 +42,25 @@ class ProductionStore:
         self.path = path
         self._lock = threading.RLock()
 
+    def initialize_empty(self) -> None:
+        """Create only a missing profile; never replace an unreadable one."""
+        with self._lock:
+            if self.path.is_file():
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            # Exclusive create prevents a second launch from replacing a profile.
+            from .vault import protect
+            with self.path.open("xb") as stream:
+                stream.write(protect(_new_state()))
+
     def snapshot(self) -> dict:
         with self._lock:
             if not self.path.is_file():
                 return _new_state()
-            data = decrypt(self.path)
+            try:
+                data = decrypt(self.path)
+            except IssuerError as exc:
+                raise IssuerError(f"Защищённый профиль {self.path}: {exc}") from exc
             if data.get("schema") != 1:
                 raise IssuerError("Версия защищённого профиля не поддерживается.")
             data.pop("admin", None)
@@ -96,6 +110,8 @@ class ProductionStore:
 
     def auto_readiness(self, profile: str | None = None) -> list[str]:
         """Conditions for starting an automatic run, independent of old UI profiles."""
+        if (self.path.parent / "IMPORT_INCOMPLETE").exists():
+            return ["Импорт был прерван. Проверьте резервные копии перед выдачей."]
         state = self.snapshot()
         magic = profile == MAGIC_GEN1A_TEST
         if magic and (not state["magic_test"]["enabled"] or

@@ -336,8 +336,11 @@ class DiagnosticEngine:
             sl1 = state.get("sl1")
             if sl1 and sector == 13:
                 pairs.append((sl1["kind"], sl1["key"]))
-        pairs += [("A", self.settings.factory_a), ("B", self.settings.factory_b),
-                  ("A", self.settings.key_a), ("B", self.settings.key_b)]
+        pairs += [("A", self.settings.factory_a), ("B", self.settings.factory_b)]
+        if self.settings.key_a is not None:
+            pairs.append(("A", self.settings.key_a))
+        if self.settings.key_b is not None:
+            pairs.append(("B", self.settings.key_b))
         pairs += [("A", key) for key in STANDARD_KEYS]
         pairs += [("B", key) for key in STANDARD_KEYS]
         return tuple((kind, key) for kind, key in dict.fromkeys(pairs)

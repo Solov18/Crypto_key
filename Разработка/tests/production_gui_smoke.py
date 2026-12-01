@@ -46,13 +46,27 @@ def main():
         assert window.connected
         assert window.workflow_panel.winfo_ismapped()
         assert not window.diagnostic_area.winfo_ismapped()
-        assert not window.production_stop.winfo_ismapped()
-        assert not window.stop.winfo_ismapped()
+        assert window.production_stop.winfo_ismapped()
+        assert window.production_stop.instate(["disabled"])
+        assert window.stop.winfo_ismapped()
+        assert window.stop.instate(["disabled"])
         assert not window.choose_port.winfo_ismapped()
         assert not window.choose_client.winfo_ismapped()
-        assert not window.reconnect.winfo_ismapped()
+        assert window.reconnect.winfo_ismapped()
+        assert window.reconnect.instate(["disabled"])
         assert window.service_menu.entrycget(0, "state") == "normal"
         assert window.service_menu.entrycget(1, "state") == "disabled"
+        assert window.scan.instate(["!disabled"])
+        assert window.production_start.instate(["disabled"])
+        # A presence poll must not disable or discard a click.
+        window.active = "presence"
+        window._buttons()
+        assert window.scan.instate(["!disabled"])
+        window.scan.invoke()
+        assert window._deferred_scan
+        window._deferred_scan = False
+        window.active = None
+        window._buttons()
         for height in (700, min(900, max(700, root.winfo_screenheight() - 80))):
             root.geometry(f"1090x{height}")
             root.update()
@@ -232,6 +246,13 @@ def main():
         window._settings_dialog()
         window._buttons()
         assert window.production_start.instate(["!disabled"]), (window.active, window.connected, window.profile_status.get())
+        window.active = "presence"
+        window._buttons()
+        window.production_start.invoke()
+        assert window._deferred_start is False
+        window._deferred_start = None
+        window.active = None
+        window._buttons()
         assert window.issue.instate(["!disabled"])
         assert "готов" in window.profile_status.get().lower()
         assert "автоматически" in window.profile_status.get().lower()

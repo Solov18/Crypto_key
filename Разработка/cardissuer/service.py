@@ -117,13 +117,15 @@ class IssuerService:
         trailer = number * 4 + 3
         rows = None
         kind: KeyType
-        attempts: tuple[tuple[KeyType, str, str], ...] = (
+        attempts: tuple[tuple[KeyType, str | None, str], ...] = (
             ("A", settings.key_a, "Настроенный"),
             ("A", settings.factory_a, "Исходный"),
             ("B", settings.key_b, "Настроенный"),
             ("B", settings.factory_b, "Исходный"),
         )
         for kind, key, label in attempts:
+            if key is None:
+                continue
             try:
                 rows = self.reader.read_sector(number, kind, key)
             except AuthFailure:
@@ -182,6 +184,8 @@ class IssuerService:
         return Sector(number, state, acl, key_a, key_b, data_ok, data_safe, detail, MappingProxyType(rows))
 
     def _scan(self, card: Card, *, offset: int = 0, total: int = 16) -> Report:
+        if self.settings.key_a is None or self.settings.key_b is None:
+            raise IssuerError("Старый профиль диагностики не настроен; используйте основную диагностику.")
         sectors = []
         for number in SECTORS:
             self._guard(card)

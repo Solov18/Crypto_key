@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import traceback
 from pathlib import Path
 
 from cardissuer.model import IssuerError, Settings
@@ -14,6 +15,7 @@ from cardissuer.service import IssuerService
 from cardissuer.production_store import ProductionStore
 from cardissuer.production import ProductionIssuer
 from cardissuer.paths import FIRST_ISSUE_UID, first_issue_root, verification_root
+from cardissuer.bootstrap import configuration_path
 
 ROOT = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 BUNDLE = Path(getattr(sys, "_MEIPASS", ROOT))
@@ -106,10 +108,10 @@ def main() -> int:
     path = args.config
     if path is None:
         candidate = ROOT / ("demo.config.json" if demo else "config.json")
-        path = BUNDLE / "demo.config.json" if demo and not candidate.is_file() else candidate
+        path = (BUNDLE / "demo.config.json" if demo and not candidate.is_file() else candidate) if demo else configuration_path(ROOT, BUNDLE)
     try:
-        settings = Settings.load(path)
         log_path = setup_log(demo)
+        settings = Settings.load(path)
         mode = "ДЕМО" if demo else "PROXMARK3"
         with device_session(settings, demo=demo, allow_write=allow_write) as reader:
             recovery = None if demo else Recovery(state_dir() / "recovery.sqlite3")
@@ -119,9 +121,16 @@ def main() -> int:
                 return cli(service, args)
             from cardissuer.ui import launch
             store = None if demo else ProductionStore(state_dir() / "production.dpapi")
+            if store is not None:
+                store.initialize_empty()
+            try:
+                trial_uid = store.pending_trial_uid() if store else None
+            except IssuerError:
+                # Preserve a damaged profile for recovery; diagnostics remain available.
+                trial_uid = None
             production = None if demo else ProductionIssuer(
                 reader, settings, store, ledger,
-                trial_uid=FIRST_ISSUE_UID if first_issue else store.pending_trial_uid())
+                trial_uid=FIRST_ISSUE_UID if first_issue else trial_uid)
             launch(service, log_path, allow_write=allow_write,
                    config_path=None if demo else path.resolve(), production=production)
             return 0
@@ -141,6 +150,23 @@ def main() -> int:
             except tk.TclError:
                 if sys.stderr is not None:
                     print(message, file=sys.stderr)
+        return 1
+    except Exception as exc:
+        logging.getLogger("cardissuer").error(
+            "Ошибка запуска %s\n%s", type(exc).__name__,
+            "".join(traceback.format_tb(exc.__traceback__)))
+        message = f"Ошибка запуска {type(exc).__name__}. Подробности записаны в технический журнал."
+        if command and sys.stderr is not None:
+            print(message, file=sys.stderr)
+        else:
+            import tkinter as tk
+            from tkinter import messagebox
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                messagebox.showerror("Dtel · Выдача ключей", message, parent=root)
+            finally:
+                root.destroy()
         return 1
 
 

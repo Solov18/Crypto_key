@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -13,6 +14,15 @@ from .model import IssuerError, Settings
 from .reader import ProxmarkReader
 from .paths import state_dir
 from .discovery import DeviceDiscovery
+
+_KEY_HEX = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{12,}(?![0-9a-f])")
+
+
+class _RedactKeys(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = _KEY_HEX.sub("[KEY REDACTED]", record.getMessage())
+        record.args = ()
+        return True
 
 if os.name == "nt":
     import msvcrt
@@ -30,6 +40,7 @@ def setup_log(demo: bool) -> Path:
         handler.close()
     handler = RotatingFileHandler(path, encoding="utf-8", maxBytes=2_000_000, backupCount=3)
     handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
+    handler.addFilter(_RedactKeys())
     logger.addHandler(handler)
     return path
 

@@ -53,7 +53,7 @@ def load(path: Path) -> dict:
 
 
 def save(path: Path, value: dict) -> None:
-    encrypted = _dpapi(json.dumps(value, ensure_ascii=False).encode("utf-8"), decrypt=False)
+    encrypted = protect(value)
     path.parent.mkdir(parents=True, exist_ok=True)
     staging = path.with_suffix(path.suffix + ".new")
     try:
@@ -64,3 +64,7 @@ def save(path: Path, value: dict) -> None:
         staging.replace(path)
     finally:
         staging.unlink(missing_ok=True)
+
+
+def protect(value: dict) -> bytes:
+    return _dpapi(json.dumps(value, ensure_ascii=False).encode("utf-8"), decrypt=False)

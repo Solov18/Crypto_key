@@ -59,8 +59,8 @@ class Settings:
     executable: Path
     port: str
     detect_ports: bool
-    key_a: str = field(repr=False)
-    key_b: str = field(repr=False)
+    key_a: str | None = field(repr=False)
+    key_b: str | None = field(repr=False)
     factory_a: str = field(repr=False)
     factory_b: str = field(repr=False)
     sector1_blocks: Mapping[int, str] = field(repr=False)
@@ -86,24 +86,32 @@ class Settings:
             if "secure_file" in raw:
                 from .vault import load as load_vault
                 secure_path = (path.resolve().parent / os.path.expandvars(raw["secure_file"])).resolve()
-                try:
-                    protected = load_vault(secure_path)
-                except IssuerError as exc:
-                    raise IssuerError(f"Защищённый файл {secure_path}: {exc}") from exc
-                raw["keys"] = protected["keys"]
-                raw["sector1_blocks"] = protected.get("sector1_blocks", {})
-            keys = raw["keys"]
+                if secure_path.is_file():
+                    try:
+                        protected = load_vault(secure_path)
+                        raw["keys"] = protected["keys"]
+                        raw["sector1_blocks"] = protected.get("sector1_blocks", {})
+                    except (IssuerError, KeyError) as exc:
+                        raise IssuerError(f"Защищённый файл {secure_path}: {exc}") from exc
+                else:
+                    # The legacy profile is optional for production diagnostics.
+                    # Never synthesize a panel secret on a new computer.
+                    raw.pop("keys", None)
+                    raw.pop("sector1_blocks", None)
+            keys = raw.get("keys")
             factory = raw.get("factory_keys", {"a": "FFFFFFFFFFFF", "b": "FFFFFFFFFFFF"})
             access = raw.get("access", {})
             proxmark = raw["proxmark"]
-            blocks = raw["sector1_blocks"]
+            blocks = raw.get("sector1_blocks", {})
             if not isinstance(blocks, dict) or not set(blocks) <= {"4", "5", "6"}:
                 raise IssuerError("В sector1_blocks допустимы только блоки 4, 5 и 6.")
-            a = hex_field(keys["a"], 12, "Key A")
-            b = hex_field(keys["b"], 12, "Key B")
+            if keys is not None and not isinstance(keys, dict):
+                raise IssuerError("Поле keys должно содержать пару Key A/B.")
+            a = hex_field(keys["a"], 12, "Key A") if keys is not None else None
+            b = hex_field(keys["b"], 12, "Key B") if keys is not None else None
             fa = hex_field(factory["a"], 12, "Исходный Key A")
             fb = hex_field(factory["b"], 12, "Исходный Key B")
-            if a == b or {a, b} & {fa, fb, "FFFFFFFFFFFF"}:
+            if a is not None and (a == b or {a, b} & {fa, fb, "FFFFFFFFFFFF"}):
                 raise IssuerError("Новые ключи должны различаться между собой и с исходными ключами.")
             edit = hex_field(access.get("editable_acl", DEFAULT_EDIT_ACL), 6, "Рабочий ACL")
             lock = hex_field(access.get("locked_acl", DEFAULT_LOCK_ACL), 6, "ACL блокировки")
@@ -144,6 +152,8 @@ class Settings:
         return self.sector1_blocks.get(block, ZERO)
 
     def trailer(self, acl: str) -> str:
+        if self.key_a is None or self.key_b is None:
+            raise IssuerError("Старый профиль записи не настроен.")
         return self.key_a + acl + self.gpb + self.key_b
 
 

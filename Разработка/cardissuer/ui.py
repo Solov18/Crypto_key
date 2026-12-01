@@ -8,6 +8,7 @@ import queue
 import re
 import sys
 import threading
+import traceback
 import tkinter as tk
 from collections.abc import Callable
 from pathlib import Path
@@ -23,6 +24,8 @@ from .reader import CardSelectionUnconfirmed, MultipleDevices, ProxmarkReader
 from .production import ProductionIssuer, AlreadyIssued, RecoveryRequired
 from .production_store import LEGACY_FUDAN_BATCH, CLEAN_MIFARE_1K, MAGIC_GEN1A_TEST, VULNERABLE_CLASSIC_1K, OWNED_STOCK_REPREPARE
 from .paths import first_issue_root
+from .paths import state_dir
+from .transfer import export_state, import_state
 from .service import EDITABLE, LOCKED, UNREADABLE, UNSAFE, IssuerService, Report
 
 LOG = logging.getLogger("cardissuer")
@@ -76,6 +79,8 @@ class Window:
         self.diagnostic_report: DiagnosticReport | None = None
         self.connected = False
         self.active: str | None = None
+        self._deferred_scan = False
+        self._deferred_start: bool | None = None
         self.closing = False
         self.successes = self.already_issued = self.rejected = self.failures = self.stopped = 0
         self.success_uids: set[str] = set()
@@ -192,6 +197,9 @@ class Window:
             if self.service.ledger is not None:
                 self.service_menu.add_command(label="История выдачи", command=self._history)
             self.service_menu.add_command(label="Открыть журнал", command=self._open_log)
+            self.service_menu.add_separator()
+            self.service_menu.add_command(label="Перенести данные: экспорт…", command=self._export_state)
+            self.service_menu.add_command(label="Перенести данные: импорт…", command=self._import_state)
             ttk.Menubutton(connection_row, text="Оборудование и история",
                            menu=self.service_menu).pack(side="right", padx=8)
         else:
@@ -373,8 +381,7 @@ class Window:
         if not self.production:
             self.lock.pack(side="left")
         self.stop = ttk.Button(actions, text="Остановить", command=self._stop)
-        if not self.production:
-            self.stop.pack(side="left", padx=7)
+        self.stop.pack(side="left", padx=7)
         if self.production:
             self.production_start = ttk.Button(actions, text="Начать выдачу", style="Primary.TButton",
                                                command=(lambda: self._start_issuance(single=True))
@@ -382,8 +389,10 @@ class Window:
             self.production_start.pack(side="left", padx=7)
             self.production_stop = ttk.Button(actions, text="Остановить после текущей карты",
                                               command=self._stop_issuance)
+            self.production_stop.pack(side="left", padx=7)
             self.production_stop_now = ttk.Button(actions, text="Остановить выдачу",
                                                   command=self._stop_issuance_now)
+            self.production_stop_now.pack(side="left", padx=7)
             self.admin_button = ttk.Button(actions, text="Настройка выпуска…", command=self._admin)
             self.admin_button.pack(side="right")
         else:
@@ -431,7 +440,7 @@ class Window:
         self.status.set(detail or view.instruction)
 
     def _buttons(self) -> None:
-        busy = self.active is not None
+        busy = self.active not in {None, "presence"}
         report = self.report
         missing = []
         if self.production:
@@ -481,30 +490,9 @@ class Window:
                                                  not self.stop_after_current)
             enabled[self.admin_button] = first_issue_root() is None
             enabled[self.export_diag] = self.diagnostic_report is not None and not busy
-            if self.connected and self.reconnect.winfo_manager():
-                self.reconnect.pack_forget()
-            elif not self.connected and not self.reconnect.winfo_manager():
-                self.reconnect.pack(side="right")
             if self.config_path is not None:
                 self.service_menu.entryconfigure(0, state="disabled" if busy or self.issuing else "normal")
                 self.service_menu.entryconfigure(1, state="disabled" if busy or self.connected else "normal")
-            if self.active in {"scan", "diagnostic"} and not self.cancel.is_set():
-                if not self.stop.winfo_manager():
-                    self.stop.pack(side="left", padx=7)
-            elif self.stop.winfo_manager():
-                self.stop.pack_forget()
-            if self.issuing and self.active == "production_issue" and not self.stop_after_current and not self.production.trial_uid:
-                if not self.production_stop.winfo_manager():
-                    self.production_stop.pack(side="left", padx=7)
-            elif self.production_stop.winfo_manager():
-                self.production_stop.pack_forget()
-            # Presence polling is frequent. Keep this control mounted while it runs,
-            # otherwise the button flashes and a click can be lost between polls.
-            if self.issuing and self.active != "production_issue" and not self.stop_after_current:
-                if not self.production_stop_now.winfo_manager():
-                    self.production_stop_now.pack(side="left", padx=7)
-            elif self.production_stop_now.winfo_manager():
-                self.production_stop_now.pack_forget()
         if self.config_path is not None and not self.demo:
             enabled[self.choose_client] = not busy and not self.connected
             enabled[self.choose_port] = not busy
@@ -513,7 +501,8 @@ class Window:
             present = self.service.reader.card is not None
             enabled.update({self.put: not busy and not present, self.remove: not busy and present})
         for widget, enable in enabled.items():
-            widget.state(["!disabled" if enable else "disabled"])
+            if widget.instate(["!disabled"]) != bool(enable):
+                widget.state(["!disabled" if enable else "disabled"])
 
     def _start(self, action: str, work: Callable[[], Any]) -> None:
         if self.active is not None or self.closing:
@@ -527,9 +516,12 @@ class Window:
                 self.events.put(("result", work()))
             except IssuerError as exc:
                 self.events.put(("error", exc))
-            except Exception:
-                LOG.error("%s | %s | Внутренняя ошибка", self.service.mode, action)
-                self.events.put(("error", IssuerError("Внутренняя ошибка. Проверьте состояние карты.")))
+            except Exception as exc:
+                # Stack frames without exception text or locals avoid leaking card keys.
+                LOG.error("%s | %s | %s\n%s", self.service.mode, action,
+                          type(exc).__name__, "".join(traceback.format_tb(exc.__traceback__)))
+                self.events.put(("error", IssuerError(
+                    f"Ошибка {type(exc).__name__} при действии «{action}». Откройте технический журнал.")))
 
         threading.Thread(target=run, name="cardissuer-reader", daemon=False).start()
 
@@ -708,6 +700,14 @@ class Window:
                     self.successes += 1
                     self._stats()
                     self.status.set("Готово. Все 16 секторов подтверждены итоговым чтением. Снимите карту.")
+            if action == "presence" and not self.closing:
+                if self._deferred_scan:
+                    self._deferred_scan = False
+                    self._scan()
+                elif self._deferred_start is not None:
+                    single = self._deferred_start
+                    self._deferred_start = None
+                    self._start_issuance(single=single)
             self._buttons()
         if self.closing and self.active is None:
             self.root.destroy()
@@ -1168,6 +1168,9 @@ class Window:
             self._reconnect()
 
     def _scan(self) -> None:
+        if self.active == "presence":
+            self._deferred_scan = True
+            return
         if self.active is not None:
             return
         self._clear_report()
@@ -1220,6 +1223,9 @@ class Window:
             self.paused_for_card = False
 
     def _start_issuance(self, *, single: bool = False) -> None:
+        if self.active == "presence":
+            self._deferred_start = single
+            return
         if not self.production or not self.connected or self.active or self.issuing:
             return
         if not self.allow_write:
@@ -1900,6 +1906,59 @@ class Window:
             self.status.set("Завершаем текущую команду считывателя…")
         else:
             self.root.destroy()
+
+    def _export_state(self) -> None:
+        if self.active or self.issuing or not self.production:
+            return
+        if not messagebox.askyesno(
+            "Экспорт данных выдачи",
+            "Архив содержит действующие ключи и историю карт. Храните файл и пароль отдельно. "
+            "Создать зашифрованную резервную копию?", parent=self.root):
+            return
+        selected = filedialog.asksaveasfilename(parent=self.root, title="Зашифрованный перенос",
+                                                defaultextension=".dtelbak",
+                                                filetypes=[("Архив DTel", "*.dtelbak")])
+        if not selected:
+            return
+        password = simpledialog.askstring("Пароль архива", "Введите пароль не короче 16 символов:",
+                                          show="*", parent=self.root)
+        if not password:
+            return
+        confirmation = simpledialog.askstring("Пароль архива", "Повторите пароль:",
+                                              show="*", parent=self.root)
+        if password != confirmation:
+            messagebox.showerror("Экспорт", "Пароли не совпадают.", parent=self.root)
+            return
+        try:
+            export_state(state_dir(), Path(selected), password)
+            self.status.set(f"Зашифрованный архив создан: {selected}")
+        except (IssuerError, OSError) as exc:
+            messagebox.showerror("Экспорт", str(exc), parent=self.root)
+
+    def _import_state(self) -> None:
+        if self.active or self.issuing or not self.production:
+            return
+        if not messagebox.askyesno(
+            "Импорт данных выдачи",
+            "Импорт разрешён только на пустой установке. Существующие профиль и историю он не заменяет. "
+            "После переноса потребуется перезапуск программы. Продолжить?", parent=self.root):
+            return
+        selected = filedialog.askopenfilename(parent=self.root, title="Зашифрованный архив DTel",
+                                              filetypes=[("Архив DTel", "*.dtelbak")])
+        if not selected:
+            return
+        password = simpledialog.askstring("Пароль архива", "Введите пароль архива:",
+                                          show="*", parent=self.root)
+        if not password:
+            return
+        try:
+            import_state(state_dir(), Path(selected), password)
+            self.allow_write = False
+            self.status.set("Данные перенесены. Закройте и снова откройте программу перед выдачей.")
+            self._buttons()
+            messagebox.showinfo("Импорт", "Данные перенесены. Перезапустите программу.", parent=self.root)
+        except (IssuerError, OSError) as exc:
+            messagebox.showerror("Импорт", str(exc), parent=self.root)
 
     def _open_log(self) -> None:
         try:

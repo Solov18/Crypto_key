@@ -1,0 +1,10 @@
+{
+  "proxmark": {
+    "executable": "Proxmark3/client/proxmark3.exe",
+    "port": "COM3",
+    "arguments": ["-p", "{port}", "-c", "{command}"],
+    "detect_ports": true
+  },
+  "factory_keys": {"a": "FFFFFFFFFFFF", "b": "FFFFFFFFFFFF"},
+  "access": {"editable_acl": "787788", "locked_acl": "078F0F", "gpb": "69"}
+}
